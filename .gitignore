@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 
 *.example
+*create_database.sql
 
 # C extensions
 *.so
