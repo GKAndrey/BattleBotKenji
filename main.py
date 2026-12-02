@@ -6,7 +6,7 @@ from aiogram.filters import Command
 from aiogram.types import Message
 
 from keys import BOT_TOKEN
-from database.db import close_db, connect_db
+from db import close_db, connect_db
 
 logging.basicConfig(
     level=logging.INFO,
