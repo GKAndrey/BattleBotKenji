@@ -22,6 +22,25 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
 
+CHARACTER_NAMES = {
+    "vivian": "Вивиан",
+    "lutius": "Люциус",
+    "hades": "Хадес",
+    "nokturt": "Ноктюрн",
+    "nocturne": "Ноктюрн",
+    "morana": "Морана",
+}
+OUTCOME_NAMES = {
+    "win": "победа",
+    "loss": "поражение",
+    "draw": "ничья",
+}
+
+
+def character_name(code: str) -> str:
+    normalized = code.strip().casefold().replace(" ", "_")
+    return CHARACTER_NAMES.get(normalized, code)
+
 
 @dp.message(Command("start"))
 async def start(message: Message) -> None:
@@ -80,7 +99,7 @@ async def stats(message: Message) -> None:
 
     output = [line("Всего", overall.wins, overall.losses, overall.draws)]
     output.extend(
-        line(row.character_code, row.wins, row.losses, row.draws)
+        line(character_name(row.character_code), row.wins, row.losses, row.draws)
         for row in characters
     )
     await message.answer("\n".join(output))
@@ -113,10 +132,10 @@ async def history(message: Message) -> None:
             or opponent.player.username
             or str(opponent.player.telegram_id)
         )
-        result = own.outcome or "идёт"
+        result = OUTCOME_NAMES.get(own.outcome or "", "идёт")
         lines.append(
-            f"#{battle.id}: {own.character_code} vs {opponent_name} "
-            f"({opponent.character_code}) — {result}, действий: {len(battle.actions)}"
+            f"Бой №{battle.id}: {character_name(own.character_code)} против {opponent_name} "
+            f"({character_name(opponent.character_code)}) — {result}, действий: {len(battle.actions)}"
         )
     await message.answer("\n".join(lines) or "История боёв пока пуста.")
 
