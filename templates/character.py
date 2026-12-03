@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from types import ModuleType
 
 
 @dataclass
 class Character:
     name: str
-    hp: int = 100
-    abilities: list[object] = field(default_factory=list)
+    hp: int = 10
+    defense: int = 0
+    g_effects: dict[str, int] = field(default_factory=dict)
+    b_effects: dict[str, int] = field(default_factory=dict)
+    abilities: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -16,30 +18,29 @@ class Character:
         if self.hp <= 0:
             raise ValueError("Character HP must be greater than zero")
 
+    def b_effects_check(self) -> None:
+        if self.b_effects:
+            if "fire" in self.b_effects:
+                if self.b_effects["fire"] > 0:
+                    self.hp -= 1
+                else:
+                    self.hp -= 2
+                self.b_effects["fire"] -= 1
+            expired_effects = [effect for effect, duration in self.b_effects.items() if duration <= 0]
+            for effect in expired_effects:
+                del self.b_effects[effect]
 
-def _character_from_module(module: ModuleType) -> Character:
-    for value in vars(module).values():
-        if isinstance(value, type) and value is not Character and issubclass(value, Character):
-            return value()
+    def g_effects_check(self) -> None:
+        if self.g_effects:
+            if "heal" in self.g_effects:
+                if self.g_effects["heal"]:
+                    self.hp += 1
+                self.g_effects["heal"] -= 1
+            expired_effects = [effect for effect, duration in self.g_effects.items() if duration <= 0]
+            for effect in expired_effects:
+                del self.g_effects[effect]
 
-    name = module.__name__.rsplit(".", 1)[-1].replace("_", " ").title()
-    return Character(name=name)
-
-
-def load_characters() -> list[Character]:
-    import persons
-
-    modules = [
-        value
-        for name, value in vars(persons).items()
-        if not name.startswith("_")
-        and isinstance(value, ModuleType)
-        and value.__package__ == persons.__name__
-    ]
-    return [_character_from_module(module) for module in sorted(modules, key=lambda m: m.__name__)]
-
-
-def __getattr__(name: str) -> object:
-    if name == "CHARACTERS":
-        return load_characters()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    def check(self) -> None:
+        for key in self.abilities.keys():
+            if self.abilities[key] > 0:
+                self.abilities[key] -= 1
