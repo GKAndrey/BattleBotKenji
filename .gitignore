@@ -185,6 +185,5 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-*persons/
 database/POSTGRES.md
 compose.yaml
