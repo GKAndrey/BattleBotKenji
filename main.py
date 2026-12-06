@@ -1,5 +1,7 @@
 ﻿import asyncio
 import logging
+import random
+import secrets
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -13,8 +15,11 @@ from database import (
     get_player_battle_history,
     get_player_stats,
     set_game_nickname,
+    create_battle,
+    record_battle_action,
+    finish_battle,
 )
-from battle import ABILITY_SLOT, Battle, render_state
+from battle import ABILITY_SLOT, Battle, RULES_VERSION, render_state
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,6 +29,15 @@ logger = logging.getLogger(__name__)
 dp = Dispatcher()
 
 battle_setup: dict[tuple[int, int], dict[str, object]] = {}
+matchmaking_queues: dict[str, list[int]] = {"random": [], "draft": []}
+queueing_by_player: dict[int, str] = {}
+queued_players: dict[int, dict[str, object]] = {}
+active_matches: dict[int, int] = {}
+online_matches: dict[int, dict[str, object]] = {}
+invite_tokens: dict[str, dict[str, object]] = {}
+pending_invites_by_player: dict[int, str] = {}
+matchmaking_lock = asyncio.Lock()
+next_match_id = 1
 CHARACTER_BUTTONS = [
     ("vivian", "🟢 Вивиан"), ("lutius", "🟡 Люциус"),
     ("hades", "🔴 Хадес"), ("nokturt", "🟣 Ноктюрн"),
@@ -40,11 +54,15 @@ CHARACTER_ACTIONS = {
 
 BUTTON_CANCEL = "✖️ Отмена"
 BUTTON_SURRENDER = "🏳️ Сдаться"
+BUTTON_CANCEL_QUEUE = "✖️ Отменить поиск"
+BUTTON_ACCEPT = "✅ Принять вызов"
+BUTTON_DECLINE = "❌ Отклонить вызов"
 
 
-def battle_keyboard(labels: list[str], *, placeholder: str) -> ReplyKeyboardMarkup:
+def battle_keyboard(labels: list[str], *, placeholder: str, footer: str | None = BUTTON_CANCEL) -> ReplyKeyboardMarkup:
     rows = [labels[i:i + 2] for i in range(0, len(labels), 2)]
-    rows.append([BUTTON_CANCEL if placeholder.startswith("Выбери") else BUTTON_SURRENDER])
+    if footer:
+        rows.append([footer])
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
         resize_keyboard=True,
@@ -68,9 +86,269 @@ def action_keyboard(battle: Battle) -> ReplyKeyboardMarkup:
         if action == "ultimate" and fighter.used_ultimate:
             continue
         actions.append(label)
-    keyboard = battle_keyboard(actions, placeholder=f"Ходит {fighter.name}")
-    keyboard.keyboard[-1] = [BUTTON_SURRENDER]
-    return keyboard
+    return battle_keyboard(actions, placeholder=f"Ходит {fighter.name}", footer=BUTTON_SURRENDER)
+
+
+def matchmaking_keyboard() -> ReplyKeyboardMarkup:
+    return battle_keyboard(
+        ["🎲 Случайный выбор", "🐍 Змеиный пик", "👥 Пригласить друга"],
+        placeholder="Выбери режим PvP",
+    )
+
+
+def invite_mode_keyboard() -> ReplyKeyboardMarkup:
+    return battle_keyboard(
+        ["🎲 Пригласить · случайный выбор", "🐍 Пригласить · змеиный пик"],
+        placeholder="Выбери режим вызова",
+    )
+
+
+def queue_keyboard() -> ReplyKeyboardMarkup:
+    return battle_keyboard([], placeholder="Ожидаем соперника", footer=BUTTON_CANCEL_QUEUE)
+
+
+def invite_accept_keyboard() -> ReplyKeyboardMarkup:
+    return battle_keyboard([BUTTON_ACCEPT, BUTTON_DECLINE], placeholder="Вызов на бой", footer=None)
+
+
+def mode_for_button(value: str) -> str | None:
+    if value in ("🎲 Случайный выбор", "🎲 Пригласить · случайный выбор"):
+        return "random"
+    if value in ("🐍 Змеиный пик", "🐍 Пригласить · змеиный пик"):
+        return "draft"
+    return None
+
+
+def character_for_d20(roll: int) -> str:
+    return ("vivian", "lutius", "hades", "nokturt", "morana")[(roll - 1) // 4]
+
+
+def player_label(entry: dict[str, object]) -> str:
+    return str(entry.get("display_name") or entry.get("username") or entry["telegram_id"])
+
+
+async def send_match_turn(bot: Bot, match: dict[str, object], events: list[str] | None = None) -> None:
+    battle = match["battle"]
+    players = match["players"]
+    chats = match["chats"]
+    if not isinstance(battle, Battle):
+        return
+    current_index = battle.turn_index
+    snapshot = render_state(battle)
+    event_text = "\n".join(events or [])
+    for index, chat_id in enumerate(chats):
+        if index == current_index:
+            text = f"⚔️ Текущий бой\n{event_text + chr(10) + chr(10) if event_text else ''}{snapshot}\n\nВаш ход. Выберите действие кнопкой внизу чата."
+            markup = action_keyboard(battle)
+        else:
+            active_name = player_label(match["player_data"][current_index])
+            text = f"⚔️ Ваш бой\n{event_text + chr(10) + chr(10) if event_text else ''}{snapshot}\n\nСейчас ход соперника: {active_name}."
+            markup = ReplyKeyboardRemove()
+        await bot.send_message(chat_id, text, reply_markup=markup)
+
+
+async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: int | None, result_type: str) -> None:
+    battle = match["battle"]
+    players = match["players"]
+    if not isinstance(battle, Battle):
+        return
+    winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])
+    await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
+    for player_id in players:
+        active_matches.pop(int(player_id), None)
+    online_matches.pop(int(match["id"]), None)
+    snapshot = render_state(battle)
+    winner_name = "Ничья" if winner_index is None else player_label(match["player_data"][winner_index])
+    for chat_id in match["chats"]:
+        await bot.send_message(
+            chat_id,
+            f"🏁 Бой завершён. Победитель: {winner_name}.\n\n{snapshot}",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+
+async def start_combat(bot: Bot, match: dict[str, object], first_turn: int) -> None:
+    players = match["players"]
+    selected = match["selected"]
+    try:
+        db_battle_id = await create_battle(
+            [(int(players[i]), str(selected[i])) for i in range(2)],
+            rules_version=RULES_VERSION,
+        )
+        battle = Battle.create(str(selected[0]), str(selected[1]))
+        battle.turn_index = first_turn
+        battle.round_start_index = first_turn
+        match["db_battle_id"] = db_battle_id
+        match["battle"] = battle
+        rolls = match.get("rolls")
+        intro = "Персонажи выбраны. Начинаем бой."
+        if rolls:
+            intro = f"Броски D20: {rolls[0]} и {rolls[1]}. Персонажи назначены случайно."
+        for chat_id in match["chats"]:
+            await bot.send_message(chat_id, intro)
+        await send_match_turn(bot, match)
+    except Exception:
+        logger.exception("Unable to start online battle")
+        for player_id in players:
+            active_matches.pop(int(player_id), None)
+        online_matches.pop(int(match["id"]), None)
+        for chat_id in match["chats"]:
+            await bot.send_message(chat_id, "Не удалось создать бой. Попробуй начать подбор ещё раз.", reply_markup=ReplyKeyboardRemove())
+
+
+async def create_online_match(
+    bot: Bot,
+    first: dict[str, object],
+    second: dict[str, object],
+    mode: str,
+) -> None:
+    global next_match_id
+    match_id = next_match_id
+    next_match_id += 1
+    player_data = [first, second]
+    match: dict[str, object] = {
+        "id": match_id,
+        "mode": mode,
+        "players": [int(first["telegram_id"]), int(second["telegram_id"])],
+        "db_players": [int(first["db_id"]), int(second["db_id"])],
+        "player_data": player_data,
+        "chats": [int(first["chat_id"]), int(second["chat_id"])],
+        "selected": [None, None],
+        "battle": None,
+        "action_no": 0,
+        "lock": asyncio.Lock(),
+    }
+    online_matches[match_id] = match
+    for player_id in match["players"]:
+        active_matches[player_id] = match_id
+    for player_id, chat_id in zip(match["players"], match["chats"]):
+        battle_setup.pop((int(chat_id), int(player_id)), None)
+        pending_invites_by_player.pop(int(player_id), None)
+
+    if mode == "random":
+        rolls = [random.randint(1, 20), random.randint(1, 20)]
+        chosen = [character_for_d20(rolls[0]), character_for_d20(rolls[1])]
+        while chosen[0] == chosen[1]:
+            loser = 0 if rolls[0] < rolls[1] else 1 if rolls[1] < rolls[0] else random.randrange(2)
+            rolls[loser] = random.randint(1, 20)
+            chosen[loser] = character_for_d20(rolls[loser])
+        match["selected"] = chosen
+        match["rolls"] = rolls
+        first_turn = 0 if rolls[0] > rolls[1] else 1 if rolls[1] > rolls[0] else random.randrange(2)
+        await start_combat(bot, match, first_turn)
+        return
+
+    rolls = [random.randint(1, 20), random.randint(1, 20)]
+    while rolls[0] == rolls[1]:
+        rolls = [random.randint(1, 20), random.randint(1, 20)]
+    first_picker = 0 if rolls[0] > rolls[1] else 1
+    match["rolls"] = rolls
+    match["draft_order"] = [first_picker, 1 - first_picker]
+    for index, chat_id in enumerate(match["chats"]):
+        if index == first_picker:
+            await bot.send_message(
+                chat_id,
+                f"Змеиный пик: ваш бросок {rolls[index]} против {rolls[1-index]}. Вы выбираете персонажа первым.",
+                reply_markup=character_keyboard(),
+            )
+        else:
+            await bot.send_message(
+                chat_id,
+                f"Змеиный пик: ожидайте выбор соперника. Ваш бросок: {rolls[index]}.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+
+
+async def join_matchmaking(message: Message, mode: str, db_id: int) -> None:
+    if message.from_user is None or message.chat is None:
+        return
+    user_id = message.from_user.id
+    if user_id in active_matches:
+        await message.answer("У тебя уже есть активный бой.")
+        return
+    entry: dict[str, object] = {
+        "telegram_id": user_id,
+        "db_id": db_id,
+        "chat_id": message.chat.id,
+        "username": message.from_user.username,
+        "display_name": message.from_user.full_name,
+    }
+    async with matchmaking_lock:
+        if user_id in queueing_by_player:
+            await message.answer("Ты уже ожидаешь соперника.", reply_markup=queue_keyboard())
+            return
+        queue = matchmaking_queues[mode]
+        opponent_id = next((candidate for candidate in queue if candidate != user_id), None)
+        if opponent_id is None:
+            queue.append(user_id)
+            queueing_by_player[user_id] = mode
+            queued_players[user_id] = entry
+            await message.answer("Ищем соперника. Я сообщу, когда бой начнётся.", reply_markup=queue_keyboard())
+            return
+        queue.remove(opponent_id)
+        queueing_by_player.pop(opponent_id, None)
+        opponent = queued_players.pop(opponent_id)
+    await create_online_match(message.bot, opponent, entry, mode)
+
+
+async def cancel_matchmaking(message: Message) -> bool:
+    if message.from_user is None:
+        return False
+    user_id = message.from_user.id
+    async with matchmaking_lock:
+        mode = queueing_by_player.pop(user_id, None)
+        if mode is None:
+            return False
+        if user_id in matchmaking_queues[mode]:
+            matchmaking_queues[mode].remove(user_id)
+        queued_players.pop(user_id, None)
+    await message.answer("Поиск соперника отменён.", reply_markup=ReplyKeyboardRemove())
+    return True
+
+
+async def create_friend_invite(message: Message, mode: str) -> None:
+    if message.from_user is None or message.chat is None:
+        return
+    bot_user = await message.bot.get_me()
+    if not bot_user.username:
+        await message.answer("Для приглашений нужна публичная ссылка на бота.")
+        return
+    token = secrets.token_urlsafe(8)
+    host = {
+        "telegram_id": message.from_user.id,
+        "db_id": await get_or_create_player(message.from_user.id, message.from_user.username),
+        "chat_id": message.chat.id,
+        "username": message.from_user.username,
+        "display_name": message.from_user.full_name,
+    }
+    invite_tokens[token] = {"host": host, "mode": mode}
+    battle_setup[(message.chat.id, message.from_user.id)] = {"stage": "invite_wait", "token": token}
+    link = f"https://t.me/{bot_user.username}?start=duel_{token}"
+    await message.answer(
+        f"Отправь другу эту ссылку. Вызов действует, пока бот запущен:\n{link}",
+        reply_markup=battle_keyboard([], placeholder="Ожидаем принятия вызова"),
+    )
+
+
+async def offer_invite(message: Message, token: str, db_id: int) -> None:
+    if message.from_user is None or message.chat is None:
+        return
+    invite = invite_tokens.get(token)
+    if invite is None:
+        await message.answer("Приглашение не найдено или уже истекло.")
+        return
+    host = invite["host"]
+    if int(host["telegram_id"]) == message.from_user.id:
+        await message.answer("Нельзя принять собственное приглашение.")
+        return
+    if message.from_user.id in active_matches or message.from_user.id in queueing_by_player:
+        await message.answer("Сначала заверши текущий бой или отмени поиск соперника.")
+        return
+    pending_invites_by_player[message.from_user.id] = token
+    await message.answer(
+        f"Игрок {player_label(host)} вызывает тебя на бой.",
+        reply_markup=invite_accept_keyboard(),
+    )
 
 CHARACTER_NAMES = {
     "vivian": "Вивиан",
@@ -94,8 +372,13 @@ def character_name(code: str) -> str:
 
 @dp.message(Command("start"))
 async def start(message: Message) -> None:
+    db_id = None
     if message.from_user is not None:
-        await get_or_create_player(message.from_user.id, message.from_user.username)
+        db_id = await get_or_create_player(message.from_user.id, message.from_user.username)
+    payload = (message.text or "").partition(" ")[2].strip()
+    if payload.startswith("duel_") and db_id is not None:
+        await offer_invite(message, payload.removeprefix("duel_"), db_id)
+        return
     await message.answer(
         "Привет! Я бот для пошаговых PvP-дуэлей. Используй /help, чтобы узнать команды.\n"
         "Задай игровой ник командой /nick <ник>."
@@ -111,7 +394,7 @@ async def help_command(message: Message) -> None:
         "/nick <ник> — выбрать игровой ник\n"
         "/stats — посмотреть статистику\n"
         "/history — последние бои\n"
-        "/battle — открыть пробный бой с кнопками\n"
+        "/battle — быстрый поиск, змеиный пик или приглашение друга\n"
         "/top — посмотреть рейтинг (пока не реализован)"
     )
 
@@ -120,10 +403,20 @@ async def help_command(message: Message) -> None:
 async def battle_command(message: Message) -> None:
     if message.from_user is None or message.chat is None:
         return
-    battle_setup[(message.chat.id, message.from_user.id)] = {"stage": "p1"}
+    if message.chat.type != "private":
+        await message.answer("Открой личный чат с ботом, чтобы начать PvP.")
+        return
+    await get_or_create_player(message.from_user.id, message.from_user.username)
+    if message.from_user.id in active_matches:
+        await message.answer("У тебя уже есть активный бой.")
+        return
+    if message.from_user.id in queueing_by_player:
+        await message.answer("Ты уже ожидаешь соперника.", reply_markup=queue_keyboard())
+        return
+    battle_setup[(message.chat.id, message.from_user.id)] = {"stage": "menu"}
     await message.answer(
-        "⚔️ Пробный бой\nВыбери персонажа, который будет ходить первым:",
-        reply_markup=character_keyboard(),
+        "⚔️ PvP\nВыбери, как начать бой:",
+        reply_markup=matchmaking_keyboard(),
     )
 
 
@@ -132,81 +425,148 @@ async def battle_button(message: Message) -> None:
     if message.from_user is None or message.chat is None or not message.text:
         return
     key = (message.chat.id, message.from_user.id)
+    value = message.text
+    if value == BUTTON_CANCEL_QUEUE and await cancel_matchmaking(message):
+        return
+
+    invite_token = pending_invites_by_player.get(message.from_user.id)
+    if invite_token and value in (BUTTON_ACCEPT, BUTTON_DECLINE):
+        pending_invites_by_player.pop(message.from_user.id, None)
+        invite = invite_tokens.get(invite_token)
+        if invite is None:
+            await message.answer("Приглашение больше недоступно.", reply_markup=ReplyKeyboardRemove())
+            return
+        host = invite["host"]
+        if value == BUTTON_DECLINE:
+            invite_tokens.pop(invite_token, None)
+            await message.bot.send_message(host["chat_id"], f"{message.from_user.username or message.from_user.id} отклонил вызов.")
+            await message.answer("Вызов отклонён.", reply_markup=ReplyKeyboardRemove())
+            return
+        if message.from_user.id in active_matches or message.from_user.id in queueing_by_player:
+            await message.answer("Сначала заверши текущий бой или отмени поиск.", reply_markup=ReplyKeyboardRemove())
+            return
+        if int(host["telegram_id"]) in active_matches or int(host["telegram_id"]) in queueing_by_player:
+            invite_tokens.pop(invite_token, None)
+            await message.answer("Создатель приглашения уже начал другой бой.", reply_markup=ReplyKeyboardRemove())
+            return
+        invite_tokens.pop(invite_token, None)
+        await message.answer("Вызов принят. Подготавливаем бой…", reply_markup=ReplyKeyboardRemove())
+        guest = {
+            "telegram_id": message.from_user.id,
+            "db_id": await get_or_create_player(message.from_user.id, message.from_user.username),
+            "chat_id": message.chat.id,
+            "username": message.from_user.username,
+            "display_name": message.from_user.full_name,
+        }
+        await create_online_match(message.bot, host, guest, str(invite["mode"]))
+        return
+
+    if value == BUTTON_CANCEL and key in battle_setup:
+        state = battle_setup.pop(key)
+        token = state.get("token")
+        if isinstance(token, str):
+            invite_tokens.pop(token, None)
+        await message.answer("Меню боя закрыто.", reply_markup=ReplyKeyboardRemove())
+        return
+
+    match_id = active_matches.get(message.from_user.id)
+    if match_id is not None:
+        match = online_matches.get(match_id)
+        if match is None:
+            active_matches.pop(message.from_user.id, None)
+            await message.answer("Бой потерял состояние. Запусти новый подбор: /battle", reply_markup=ReplyKeyboardRemove())
+            return
+        async with match["lock"]:
+            battle = match.get("battle")
+            player_index = match["players"].index(message.from_user.id)
+            if not isinstance(battle, Battle):
+                order = match["draft_order"]
+                picker = order[len([code for code in match["selected"] if code is not None])]
+                if player_index != picker:
+                    await message.answer("Сейчас выбирает соперник.", reply_markup=ReplyKeyboardRemove())
+                    return
+                selected = next((code for code, label in CHARACTER_BUTTONS if label == value), None)
+                already_selected = [code for code in match["selected"] if code is not None]
+                if selected is None or selected in already_selected:
+                    await message.answer("Выбери свободного персонажа кнопкой под полем ввода.")
+                    return
+                match["selected"][player_index] = selected
+                chosen_count = len([code for code in match["selected"] if code is not None])
+                if chosen_count == 1:
+                    next_picker = order[1]
+                    for index, chat_id in enumerate(match["chats"]):
+                        if index == next_picker:
+                            await message.bot.send_message(
+                                chat_id,
+                                f"Соперник выбрал {CHARACTER_NAMES[selected]}. Теперь выбери своего персонажа.",
+                                reply_markup=character_keyboard(excluded=selected),
+                            )
+                        else:
+                            await message.bot.send_message(chat_id, f"Ты выбрал {CHARACTER_NAMES[selected]}. Ждём выбор соперника.", reply_markup=ReplyKeyboardRemove())
+                    return
+                await start_combat(message.bot, match, order[0])
+                return
+
+            if value == BUTTON_SURRENDER:
+                await finish_online_match(message.bot, match, 1 - player_index, "surrender")
+                return
+            if player_index != battle.turn_index:
+                await message.answer("Сейчас ход соперника.", reply_markup=ReplyKeyboardRemove())
+                return
+            action_map = dict(CHARACTER_ACTIONS[battle.current.code])
+            action = next((code for code, label in action_map.items() if label == value), None)
+            if action is None:
+                await message.answer("Выбери доступное действие кнопкой под полем ввода.", reply_markup=action_keyboard(battle))
+                return
+            action_no = int(match["action_no"]) + 1
+            turn_no = battle.turn_no
+            try:
+                events = battle.act(action)
+                match["action_no"] = action_no
+                await record_battle_action(
+                    int(match["db_battle_id"]),
+                    action_no,
+                    turn_no,
+                    int(match["db_players"][player_index]),
+                    action,
+                    {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
+                )
+            except ValueError as exc:
+                await message.answer(str(exc), reply_markup=action_keyboard(battle))
+                return
+            if battle.finished:
+                await finish_online_match(message.bot, match, battle.winner, "draw" if battle.winner is None else "normal")
+            else:
+                await send_match_turn(message.bot, match, events)
+        return
+
     state = battle_setup.get(key)
     if state is None:
         return
-
-    value = message.text
-    if value == BUTTON_CANCEL:
-        battle_setup.pop(key, None)
-        await message.answer("Настройка боя отменена.", reply_markup=ReplyKeyboardRemove())
-        return
-
     stage = state.get("stage")
-    if stage == "p1":
-        selected = next((code for code, label in CHARACTER_BUTTONS if label == value), None)
-        if selected is None:
-            await message.answer("Выбери персонажа кнопкой под полем ввода.")
-            return
-        state.update(stage="p2", first=selected)
-        await message.answer(
-            f"Первый боец: {CHARACTER_NAMES[selected]}. Теперь выбери соперника:",
-            reply_markup=character_keyboard(excluded=selected),
-        )
-        return
-
-    if stage == "p2":
-        selected = next((code for code, label in CHARACTER_BUTTONS if label == value), None)
-        first = state.get("first")
-        if selected is None or selected == first:
-            await message.answer("Выбери другого персонажа кнопкой под полем ввода.")
-            return
-        try:
-            battle = Battle.create(str(first), selected)
-        except ValueError as exc:
-            await message.answer(str(exc))
-            return
-        state.update(stage="fight", battle=battle)
-        await message.answer(
-            f"Бой начался! {battle.current.name}, твой ход. Выбери действие:",
-            reply_markup=action_keyboard(battle),
-        )
-        return
-
-    if stage == "fight":
-        battle = state.get("battle")
-        if not isinstance(battle, Battle):
+    if stage == "menu":
+        mode = mode_for_button(value)
+        if mode:
             battle_setup.pop(key, None)
-            await message.answer("Состояние боя потеряно. Начни заново: /battle", reply_markup=ReplyKeyboardRemove())
-            return
-        current_actions = dict(CHARACTER_ACTIONS[battle.current.code])
-        action = next((code for code, label in current_actions.items() if label == value), None)
-        if value == BUTTON_SURRENDER:
-            winner = battle.opponent.name
-            battle_setup.pop(key, None)
-            await message.answer(f"🏳️ {battle.current.name} сдался. Победитель: {winner}.", reply_markup=ReplyKeyboardRemove())
-            return
-        if action is None:
-            await message.answer(f"Сейчас ходит {battle.current.name}. Выбери действие на клавиатуре ниже.")
-            return
-        try:
-            events = battle.act(action)
-        except ValueError as exc:
-            await message.answer(f"{exc}\nВыбери доступное действие:", reply_markup=action_keyboard(battle))
-            return
-        report = ["\n".join(events), render_state(battle)]
-        if battle.finished:
-            winner = "Ничья" if battle.winner is None else battle.fighters[battle.winner].name
-            battle_setup.pop(key, None)
-            report.append(f"🏁 Бой завершён. {winner}.")
-            await message.answer("\n\n".join(report), reply_markup=ReplyKeyboardRemove())
-            return
-        report.append(f"Ход {battle.current.name}: выбери действие внизу чата.")
-        await message.answer("\n\n".join(report), reply_markup=action_keyboard(battle))
+            db_id = await get_or_create_player(message.from_user.id, message.from_user.username)
+            await join_matchmaking(message, mode, db_id)
+        elif value == "👥 Пригласить друга":
+            state["stage"] = "invite_mode"
+            await message.answer("Выбери режим вызова:", reply_markup=invite_mode_keyboard())
+        else:
+            await message.answer("Выбери режим кнопкой под полем ввода.", reply_markup=matchmaking_keyboard())
         return
-
-    battle_setup.pop(key, None)
-    await message.answer("Сценарий боя сбросился. Начни заново: /battle", reply_markup=ReplyKeyboardRemove())
+    if stage == "invite_mode":
+        mode = mode_for_button(value)
+        if mode:
+            battle_setup.pop(key, None)
+            await create_friend_invite(message, mode)
+        else:
+            await message.answer("Выбери режим кнопкой ниже.", reply_markup=invite_mode_keyboard())
+        return
+    if stage == "invite_wait":
+        await message.answer("Приглашение создано. Отправь другу ссылку или нажми «Отмена».")
+        return
 
 
 @dp.message(Command("nick"))

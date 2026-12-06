@@ -88,6 +88,7 @@ class FighterState:
 class Battle:
     fighters: list[FighterState]
     turn_index: int = 0
+    round_start_index: int = 0
     turn_no: int = 1
     action_no: int = 0
     finished: bool = False
@@ -308,7 +309,7 @@ class Battle:
             actor.shield_turns -= 1
             actor.character.defense = max(0, actor.shield_turns)
         self.turn_index = 1 - self.turn_index
-        if self.turn_index == 0:
+        if self.turn_index == self.round_start_index:
             self.turn_no += 1
 
 
