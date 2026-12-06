@@ -23,10 +23,9 @@ class Morana(Character):
     
     def ability_3(self, target) -> None:
         if self.abilities['Туман'] == 0:
-            if self.atack(target, 2):
-                self.g_effects['evasion'] = 1
-                self.abilities['Туман'] = 3
-                return True
+            self.g_effects['ADD'] = 1
+            self.abilities['Туман'] = 3
+            return True
         return False
 
     def ultimate(self, target) -> None:
