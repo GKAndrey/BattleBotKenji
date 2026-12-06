@@ -7,6 +7,7 @@ bufs = [
     "spike2",
     "regen",
     "buff_atak_1",
+    "buff_atak_3",
     "def_idnor2",
 ]
 debufs = [
@@ -39,13 +40,18 @@ class Character:
     def atack(self, target, damage:int, def_idnor:int = 0) -> bool:
         if self.b_effects["weakness2"]:
             damage -= 2
-            del self.b_effects["weakness2"]
+            # del self.b_effects["weakness2"]
             if damage <= 0:
                 return False
+            
         if self.b_effects["buff_atak_1"]:
             damage += 1
-            del self.b_effects["buff_atak_1"]
-        
+            # del self.b_effects["buff_atak_1"]
+
+        if self.b_effects["buff_atak_3"]:
+            damage += 3
+            # del self.b_effects["buff_atak_3"]    
+                
         if target.defense:
             if def_idnor:
                 target.hp -= damage
