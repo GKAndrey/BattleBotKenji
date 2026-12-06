@@ -1,9 +1,9 @@
 ﻿import asyncio
 import logging
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 from keys import BOT_TOKEN
 from database import (
@@ -14,6 +14,7 @@ from database import (
     get_player_stats,
     set_game_nickname,
 )
+from battle import ABILITY_SLOT, Battle, render_state
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,6 +22,55 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
+
+battle_setup: dict[tuple[int, int], dict[str, object]] = {}
+CHARACTER_BUTTONS = [
+    ("vivian", "🟢 Вивиан"), ("lutius", "🟡 Люциус"),
+    ("hades", "🔴 Хадес"), ("nokturt", "🟣 Ноктюрн"),
+    ("morana", "🩸 Морана"),
+]
+CHARACTER_ACTIONS = {
+    "vivian": [("shield", "🛡 Щит"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
+    "lutius": [("shoulder", "🛡 Плечо"), ("attack", "⚔️ Меч"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
+    "hades": [("shot", "🏹 Выстрел"), ("attack", "🗡 Оружие"), ("helmet", "⛑ Шлем"), ("ultimate", "🔥 Ульта")],
+    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "🌑 Тень смерти")],
+    "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("fog", "🌫 Туман"), ("ultimate", "🌕 Кровавая луна")],
+}
+
+
+BUTTON_CANCEL = "✖️ Отмена"
+BUTTON_SURRENDER = "🏳️ Сдаться"
+
+
+def battle_keyboard(labels: list[str], *, placeholder: str) -> ReplyKeyboardMarkup:
+    rows = [labels[i:i + 2] for i in range(0, len(labels), 2)]
+    rows.append([BUTTON_CANCEL if placeholder.startswith("Выбери") else BUTTON_SURRENDER])
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder=placeholder,
+    )
+
+
+def character_keyboard(excluded: str | None = None) -> ReplyKeyboardMarkup:
+    labels = [label for code, label in CHARACTER_BUTTONS if code != excluded]
+    return battle_keyboard(labels, placeholder="Выбери персонажа")
+
+
+def action_keyboard(battle: Battle) -> ReplyKeyboardMarkup:
+    fighter = battle.current
+    actions = []
+    for action, label in CHARACTER_ACTIONS[fighter.code]:
+        slot = ABILITY_SLOT.get((fighter.code, action))
+        if slot and fighter.cooldowns.get(slot, 0) > 0:
+            continue
+        if action == "ultimate" and fighter.used_ultimate:
+            continue
+        actions.append(label)
+    keyboard = battle_keyboard(actions, placeholder=f"Ходит {fighter.name}")
+    keyboard.keyboard[-1] = [BUTTON_SURRENDER]
+    return keyboard
 
 CHARACTER_NAMES = {
     "vivian": "Вивиан",
@@ -61,8 +111,102 @@ async def help_command(message: Message) -> None:
         "/nick <ник> — выбрать игровой ник\n"
         "/stats — посмотреть статистику\n"
         "/history — последние бои\n"
+        "/battle — открыть пробный бой с кнопками\n"
         "/top — посмотреть рейтинг (пока не реализован)"
     )
+
+
+@dp.message(Command("battle"))
+async def battle_command(message: Message) -> None:
+    if message.from_user is None or message.chat is None:
+        return
+    battle_setup[(message.chat.id, message.from_user.id)] = {"stage": "p1"}
+    await message.answer(
+        "⚔️ Пробный бой\nВыбери персонажа, который будет ходить первым:",
+        reply_markup=character_keyboard(),
+    )
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def battle_button(message: Message) -> None:
+    if message.from_user is None or message.chat is None or not message.text:
+        return
+    key = (message.chat.id, message.from_user.id)
+    state = battle_setup.get(key)
+    if state is None:
+        return
+
+    value = message.text
+    if value == BUTTON_CANCEL:
+        battle_setup.pop(key, None)
+        await message.answer("Настройка боя отменена.", reply_markup=ReplyKeyboardRemove())
+        return
+
+    stage = state.get("stage")
+    if stage == "p1":
+        selected = next((code for code, label in CHARACTER_BUTTONS if label == value), None)
+        if selected is None:
+            await message.answer("Выбери персонажа кнопкой под полем ввода.")
+            return
+        state.update(stage="p2", first=selected)
+        await message.answer(
+            f"Первый боец: {CHARACTER_NAMES[selected]}. Теперь выбери соперника:",
+            reply_markup=character_keyboard(excluded=selected),
+        )
+        return
+
+    if stage == "p2":
+        selected = next((code for code, label in CHARACTER_BUTTONS if label == value), None)
+        first = state.get("first")
+        if selected is None or selected == first:
+            await message.answer("Выбери другого персонажа кнопкой под полем ввода.")
+            return
+        try:
+            battle = Battle.create(str(first), selected)
+        except ValueError as exc:
+            await message.answer(str(exc))
+            return
+        state.update(stage="fight", battle=battle)
+        await message.answer(
+            f"Бой начался! {battle.current.name}, твой ход. Выбери действие:",
+            reply_markup=action_keyboard(battle),
+        )
+        return
+
+    if stage == "fight":
+        battle = state.get("battle")
+        if not isinstance(battle, Battle):
+            battle_setup.pop(key, None)
+            await message.answer("Состояние боя потеряно. Начни заново: /battle", reply_markup=ReplyKeyboardRemove())
+            return
+        current_actions = dict(CHARACTER_ACTIONS[battle.current.code])
+        action = next((code for code, label in current_actions.items() if label == value), None)
+        if value == BUTTON_SURRENDER:
+            winner = battle.opponent.name
+            battle_setup.pop(key, None)
+            await message.answer(f"🏳️ {battle.current.name} сдался. Победитель: {winner}.", reply_markup=ReplyKeyboardRemove())
+            return
+        if action is None:
+            await message.answer(f"Сейчас ходит {battle.current.name}. Выбери действие на клавиатуре ниже.")
+            return
+        try:
+            events = battle.act(action)
+        except ValueError as exc:
+            await message.answer(f"{exc}\nВыбери доступное действие:", reply_markup=action_keyboard(battle))
+            return
+        report = ["\n".join(events), render_state(battle)]
+        if battle.finished:
+            winner = "Ничья" if battle.winner is None else battle.fighters[battle.winner].name
+            battle_setup.pop(key, None)
+            report.append(f"🏁 Бой завершён. {winner}.")
+            await message.answer("\n\n".join(report), reply_markup=ReplyKeyboardRemove())
+            return
+        report.append(f"Ход {battle.current.name}: выбери действие внизу чата.")
+        await message.answer("\n\n".join(report), reply_markup=action_keyboard(battle))
+        return
+
+    battle_setup.pop(key, None)
+    await message.answer("Сценарий боя сбросился. Начни заново: /battle", reply_markup=ReplyKeyboardRemove())
 
 
 @dp.message(Command("nick"))
