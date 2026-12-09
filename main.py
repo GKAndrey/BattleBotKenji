@@ -15,11 +15,11 @@ from database import (
     get_player_battle_history,
     get_player_stats,
     set_game_nickname,
-    create_battle,
-    record_battle_action,
-    finish_battle,
 )
-from battle import ABILITY_SLOT, Battle, RULES_VERSION, render_state
+from battle import (
+    Battle, action_for_label, apply_online_action, available_actions,
+    persist_online_battle_result, render_state, start_online_battle,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,15 +43,6 @@ CHARACTER_BUTTONS = [
     ("hades", "🔴 Хадес"), ("nokturt", "🟣 Ноктюрн"),
     ("morana", "🩸 Морана"),
 ]
-CHARACTER_ACTIONS = {
-    "vivian": [("shield", "🛡 Щит"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
-    "lutius": [("shoulder", "🛡 Плечо"), ("attack", "⚔️ Меч"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
-    "hades": [("shot", "🏹 Выстрел"), ("attack", "🗡 Оружие"), ("helmet", "⛑ Шлем"), ("ultimate", "🔥 Ульта")],
-    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "🌑 Тень смерти")],
-    "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("fog", "🌫 Туман"), ("ultimate", "🌕 Кровавая луна")],
-}
-
-
 BUTTON_CANCEL = "✖️ Отмена"
 BUTTON_SURRENDER = "🏳️ Сдаться"
 BUTTON_CANCEL_QUEUE = "✖️ Отменить поиск"
@@ -78,14 +69,7 @@ def character_keyboard(excluded: str | None = None) -> ReplyKeyboardMarkup:
 
 def action_keyboard(battle: Battle) -> ReplyKeyboardMarkup:
     fighter = battle.current
-    actions = []
-    for action, label in CHARACTER_ACTIONS[fighter.code]:
-        slot = ABILITY_SLOT.get((fighter.code, action))
-        if slot and fighter.cooldowns.get(slot, 0) > 0:
-            continue
-        if action == "ultimate" and fighter.used_ultimate:
-            continue
-        actions.append(label)
+    actions = [label for _, label in available_actions(battle)]
     return battle_keyboard(actions, placeholder=f"Ходит {fighter.name}", footer=BUTTON_SURRENDER)
 
 
@@ -152,8 +136,7 @@ async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: 
     players = match["players"]
     if not isinstance(battle, Battle):
         return
-    winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])
-    await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
+    await persist_online_battle_result(match, winner_index, result_type)
     for player_id in players:
         active_matches.pop(int(player_id), None)
     online_matches.pop(int(match["id"]), None)
@@ -171,15 +154,7 @@ async def start_combat(bot: Bot, match: dict[str, object], first_turn: int) -> N
     players = match["players"]
     selected = match["selected"]
     try:
-        db_battle_id = await create_battle(
-            [(int(players[i]), str(selected[i])) for i in range(2)],
-            rules_version=RULES_VERSION,
-        )
-        battle = Battle.create(str(selected[0]), str(selected[1]))
-        battle.turn_index = first_turn
-        battle.round_start_index = first_turn
-        match["db_battle_id"] = db_battle_id
-        match["battle"] = battle
+        battle = await start_online_battle(match, first_turn)
         rolls = match.get("rolls")
         intro = "Персонажи выбраны. Начинаем бой."
         if rolls:
@@ -513,24 +488,12 @@ async def battle_button(message: Message) -> None:
             if player_index != battle.turn_index:
                 await message.answer("Сейчас ход соперника.", reply_markup=ReplyKeyboardRemove())
                 return
-            action_map = dict(CHARACTER_ACTIONS[battle.current.code])
-            action = next((code for code, label in action_map.items() if label == value), None)
+            action = action_for_label(battle, value)
             if action is None:
                 await message.answer("Выбери доступное действие кнопкой под полем ввода.", reply_markup=action_keyboard(battle))
                 return
-            action_no = int(match["action_no"]) + 1
-            turn_no = battle.turn_no
             try:
-                events = battle.act(action)
-                match["action_no"] = action_no
-                await record_battle_action(
-                    int(match["db_battle_id"]),
-                    action_no,
-                    turn_no,
-                    int(match["db_players"][player_index]),
-                    action,
-                    {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
-                )
+                events = await apply_online_action(match, player_index, action)
             except ValueError as exc:
                 await message.answer(str(exc), reply_markup=action_keyboard(battle))
                 return

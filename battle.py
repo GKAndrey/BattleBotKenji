@@ -44,6 +44,16 @@ ABILITY_SLOT = {
     ("morana", "grip"): "Кровавая хватка", ("morana", "fog"): "Туман",
 }
 
+# Telegram action labels are kept beside the combat rules so the UI and combat
+# validation use one shared description of each fighter's available actions.
+CHARACTER_ACTIONS = {
+    "vivian": [("shield", "🛡 Щит"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
+    "lutius": [("shoulder", "🛡 Плечо"), ("attack", "⚔️ Меч"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
+    "hades": [("shot", "🏹 Выстрел"), ("attack", "🗡 Оружие"), ("helmet", "⛑ Шлем"), ("ultimate", "🔥 Ульта")],
+    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "🌑 Тень смерти")],
+    "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("fog", "🌫 Туман"), ("ultimate", "🌕 Кровавая луна")],
+}
+
 
 @dataclass
 class FighterState:
@@ -337,3 +347,68 @@ def render_state(battle: Battle) -> str:
         cooldowns = ", ".join(f"{name}: {count}" for name, count in fighter.cooldowns.items() if count > 0) or "нет"
         rows.append(f"{fighter.name}: {fighter.hp}/{fighter.max_hp} HP · КД: {cooldowns}{marker}")
     return "\n".join(rows)
+
+
+def available_actions(battle: Battle) -> list[tuple[str, str]]:
+    fighter = battle.current
+    return [
+        (action, label)
+        for action, label in CHARACTER_ACTIONS[fighter.code]
+        if not ((slot := ABILITY_SLOT.get((fighter.code, action))) and fighter.cooldowns.get(slot, 0) > 0)
+        and not (action == "ultimate" and fighter.used_ultimate)
+    ]
+
+
+def action_for_label(battle: Battle, label: str) -> str | None:
+    return next((action for action, text in CHARACTER_ACTIONS[battle.current.code] if text == label), None)
+
+
+async def apply_online_action(match: dict[str, object], player_index: int, action: str) -> list[str]:
+    """Apply one validated online turn and persist its action record."""
+    from database import record_battle_action
+
+    battle = match.get("battle")
+    if not isinstance(battle, Battle):
+        raise ValueError("Бой ещё не начался.")
+    if player_index != battle.turn_index:
+        raise ValueError("Сейчас ход соперника.")
+
+    action_no = int(match["action_no"]) + 1
+    turn_no = battle.turn_no
+    events = battle.act(action)
+    await record_battle_action(
+        int(match["db_battle_id"]),
+        action_no,
+        turn_no,
+        int(match["db_players"][player_index]),
+        action,
+        {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
+    )
+    match["action_no"] = action_no
+    return events
+
+
+async def start_online_battle(match: dict[str, object], first_turn: int) -> Battle:
+    """Create and persist the combat state for a matched pair."""
+    from database import create_battle
+
+    players = match["players"]
+    selected = match["selected"]
+    db_battle_id = await create_battle(
+        [(int(players[i]), str(selected[i])) for i in range(2)],
+        rules_version=RULES_VERSION,
+    )
+    battle = Battle.create(str(selected[0]), str(selected[1]))
+    battle.turn_index = first_turn
+    battle.round_start_index = first_turn
+    match["db_battle_id"] = db_battle_id
+    match["battle"] = battle
+    return battle
+
+
+async def persist_online_battle_result(match: dict[str, object], winner_index: int | None, result_type: str) -> None:
+    """Persist the completed result and participant statistics."""
+    from database import finish_battle
+
+    winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])
+    await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
