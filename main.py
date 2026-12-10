@@ -49,7 +49,7 @@ BUTTON_CANCEL_QUEUE = "✖️ Отменить поиск"
 BUTTON_ACCEPT = "✅ Принять вызов"
 BUTTON_DECLINE = "❌ Отклонить вызов"
 
-
+# Интерфейс: клавиатуры и форматирование игровых подписей.
 def battle_keyboard(labels: list[str], *, placeholder: str, footer: str | None = BUTTON_CANCEL) -> ReplyKeyboardMarkup:
     rows = [labels[i:i + 2] for i in range(0, len(labels), 2)]
     if footer:
@@ -95,6 +95,7 @@ def invite_accept_keyboard() -> ReplyKeyboardMarkup:
     return battle_keyboard([BUTTON_ACCEPT, BUTTON_DECLINE], placeholder="Вызов на бой", footer=None)
 
 
+# Преобразование ответов игрока и игровых значений в подписи для сообщений.
 def mode_for_button(value: str) -> str | None:
     if value in ("🎲 Случайный выбор", "🎲 Пригласить · случайный выбор"):
         return "random"
@@ -110,7 +111,136 @@ def character_for_d20(roll: int) -> str:
 def player_label(entry: dict[str, object]) -> str:
     return str(entry.get("display_name") or entry.get("username") or entry["telegram_id"])
 
+CHARACTER_NAMES = {
+    "vivian": "Вивиан",
+    "lutius": "Люциус",
+    "hades": "Хадес",
+    "nokturt": "Ноктюрн",
+    "nocturne": "Ноктюрн",
+    "morana": "Морана",
+}
+OUTCOME_NAMES = {
+    "win": "победа",
+    "loss": "поражение",
+    "draw": "ничья",
+}
 
+
+def character_name(code: str) -> str:
+    normalized = code.strip().casefold().replace(" ", "_")
+    return CHARACTER_NAMES.get(normalized, code)
+
+# Общие команды бота.
+@dp.message(Command("start"))
+async def start(message: Message) -> None:
+    db_id = None
+    if message.from_user is not None:
+        db_id = await get_or_create_player(message.from_user.id, message.from_user.username)
+    payload = (message.text or "").partition(" ")[2].strip()
+    if payload.startswith("duel_") and db_id is not None:
+        await offer_invite(message, payload.removeprefix("duel_"), db_id)
+        return
+    await message.answer(
+        "Привет! Я бот для пошаговых PvP-дуэлей. Используй /help, чтобы узнать команды.\n"
+        "Задай игровой ник командой /nick <ник>."
+    )
+
+
+@dp.message(Command("help"))
+async def help_command(message: Message) -> None:
+    await message.answer(
+        "Доступные команды:\n"
+        "/start — начать работу с ботом\n"
+        "/help — показать это сообщение\n"
+        "/nick <ник> — выбрать игровой ник\n"
+        "/stats — посмотреть статистику\n"
+        "/history — последние бои\n"
+        "/battle — быстрый поиск, змеиный пик или приглашение друга\n"
+        "/top — посмотреть рейтинг (пока не реализован)"
+    )
+
+# Профиль игрока и просмотр результатов.
+@dp.message(Command("nick"))
+async def set_nickname(message: Message) -> None:
+    if message.from_user is None:
+        return
+    nickname = (message.text or "").partition(" ")[2].strip()
+    if not nickname:
+        await message.answer("Укажи ник: /nick <ник>")
+        return
+    if len(nickname) > 32:
+        await message.answer("Ник должен быть не длиннее 32 символов.")
+        return
+
+    await get_or_create_player(message.from_user.id, message.from_user.username)
+    await set_game_nickname(message.from_user.id, nickname)
+    await message.answer(f"Игровой ник установлен: {nickname}")
+
+
+@dp.message(Command("stats"))
+async def stats(message: Message) -> None:
+    if message.from_user is None:
+        return
+    await get_or_create_player(message.from_user.id, message.from_user.username)
+    overall, characters = await get_player_stats(message.from_user.id)
+    if overall is None or not (overall.wins or overall.losses or overall.draws):
+        await message.answer("Пока нет завершённых боёв.")
+        return
+
+    def line(label: str, wins: int, losses: int, draws: int) -> str:
+        total = wins + losses + draws
+        rate = wins / total * 100 if total else 0
+        return f"{label}: {wins} побед, {losses} поражений, {draws} ничьих — {rate:.1f}% побед"
+
+    output = [line("Всего", overall.wins, overall.losses, overall.draws)]
+    output.extend(
+        line(character_name(row.character_code), row.wins, row.losses, row.draws)
+        for row in characters
+    )
+    await message.answer("\n".join(output))
+
+
+@dp.message(Command("history"))
+async def history(message: Message) -> None:
+    if message.from_user is None:
+        return
+    battles = await get_player_battle_history(message.from_user.id, limit=10)
+    if not battles:
+        await message.answer("История боёв пока пуста.")
+        return
+
+    lines = []
+    for battle in battles:
+        own = next(
+            participant for participant in battle.participants
+            if participant.player.telegram_id == message.from_user.id
+        )
+        opponent = next(
+            (participant for participant in battle.participants
+                if participant.player.telegram_id != message.from_user.id),
+            None,
+        )
+        if opponent is None:
+            continue
+        opponent_name = (
+            opponent.player.game_nickname
+            or opponent.player.username
+            or str(opponent.player.telegram_id)
+        )
+        result = OUTCOME_NAMES.get(own.outcome or "", "идёт")
+        lines.append(
+            f"Бой №{battle.id}: {character_name(own.character_code)} против {opponent_name} "
+            f"({character_name(opponent.character_code)}) — {result}, действий: {len(battle.actions)}"
+        )
+    await message.answer("\n".join(lines) or "История боёв пока пуста.")
+
+
+@dp.message(Command("top"))
+async def top(message: Message) -> None:
+    await message.answer("Рейтинг пока не реализован.")
+
+# Игровая логика: матчи, подбор соперников и приглашения.
+# Отправка состояния боя игрокам и завершение онлайн-матча.
 async def send_match_turn(bot: Bot, match: dict[str, object], events: list[str] | None = None) -> None:
     battle = match["battle"]
     players = match["players"]
@@ -171,6 +301,7 @@ async def start_combat(bot: Bot, match: dict[str, object], first_turn: int) -> N
             await bot.send_message(chat_id, "Не удалось создать бой. Попробуй начать подбор ещё раз.", reply_markup=ReplyKeyboardRemove())
 
 
+# Создание матча, подбор соперника и приглашения в бой.
 async def create_online_match(
     bot: Bot,
     first: dict[str, object],
@@ -213,23 +344,56 @@ async def create_online_match(
         await start_combat(bot, match, first_turn)
         return
 
-    rolls = [random.randint(1, 20), random.randint(1, 20)]
-    while rolls[0] == rolls[1]:
-        rolls = [random.randint(1, 20), random.randint(1, 20)]
-    first_picker = 0 if rolls[0] > rolls[1] else 1
-    match["rolls"] = rolls
+    heads_player = random.randrange(2)
+    coin_sides = {"орёл": heads_player, "решка": 1 - heads_player}
+    match["coin_sides"] = coin_sides
+    for chat_id in match["chats"]:
+        await bot.send_message(
+            chat_id,
+            "Жеребьёвка змеиного пика:\n"
+            f"Орёл — {player_label(player_data[coin_sides['орёл']])}; "
+            f"решка — {player_label(player_data[coin_sides['решка']])}.\n"
+            "Бросаем кубик: 1–3 — орёл, 4–6 — решка.",
+        )
+
+    try:
+        # Telegram возвращает результат интерактивного броска в поле Message.dice.value.
+        dice_message = await bot.send_dice(chat_id=int(match["chats"][0]), emoji="🎲")
+        dice = dice_message.dice
+        if dice is None or dice.value not in range(1, 7):
+            raise RuntimeError("Telegram did not return a valid dice result")
+    except Exception:
+        logger.exception("Unable to toss dice for snake draft")
+        for player_id in match["players"]:
+            active_matches.pop(int(player_id), None)
+        online_matches.pop(match_id, None)
+        for chat_id in match["chats"]:
+            await bot.send_message(
+                chat_id,
+                "Не удалось провести жеребьёвку. Попробуй начать подбор ещё раз.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        return
+
+    dice_value = dice.value
+    winning_side = "орёл" if dice_value <= 3 else "решка"
+    first_picker = coin_sides[winning_side]
     match["draft_order"] = [first_picker, 1 - first_picker]
     for index, chat_id in enumerate(match["chats"]):
+        result_text = (
+            f"Выпало {dice_value} — {winning_side}. "
+            f"Первым выбирает {player_label(player_data[first_picker])}."
+        )
         if index == first_picker:
             await bot.send_message(
                 chat_id,
-                f"Змеиный пик: ваш бросок {rolls[index]} против {rolls[1-index]}. Вы выбираете персонажа первым.",
+                f"{result_text}\nВыбирай персонажа.",
                 reply_markup=character_keyboard(),
             )
         else:
             await bot.send_message(
                 chat_id,
-                f"Змеиный пик: ожидайте выбор соперника. Ваш бросок: {rolls[index]}.",
+                f"{result_text}\nОжидай выбор соперника.",
                 reply_markup=ReplyKeyboardRemove(),
             )
 
@@ -325,55 +489,8 @@ async def offer_invite(message: Message, token: str, db_id: int) -> None:
         reply_markup=invite_accept_keyboard(),
     )
 
-CHARACTER_NAMES = {
-    "vivian": "Вивиан",
-    "lutius": "Люциус",
-    "hades": "Хадес",
-    "nokturt": "Ноктюрн",
-    "nocturne": "Ноктюрн",
-    "morana": "Морана",
-}
-OUTCOME_NAMES = {
-    "win": "победа",
-    "loss": "поражение",
-    "draw": "ничья",
-}
-
-
-def character_name(code: str) -> str:
-    normalized = code.strip().casefold().replace(" ", "_")
-    return CHARACTER_NAMES.get(normalized, code)
-
-
-@dp.message(Command("start"))
-async def start(message: Message) -> None:
-    db_id = None
-    if message.from_user is not None:
-        db_id = await get_or_create_player(message.from_user.id, message.from_user.username)
-    payload = (message.text or "").partition(" ")[2].strip()
-    if payload.startswith("duel_") and db_id is not None:
-        await offer_invite(message, payload.removeprefix("duel_"), db_id)
-        return
-    await message.answer(
-        "Привет! Я бот для пошаговых PvP-дуэлей. Используй /help, чтобы узнать команды.\n"
-        "Задай игровой ник командой /nick <ник>."
-    )
-
-
-@dp.message(Command("help"))
-async def help_command(message: Message) -> None:
-    await message.answer(
-        "Доступные команды:\n"
-        "/start — начать работу с ботом\n"
-        "/help — показать это сообщение\n"
-        "/nick <ник> — выбрать игровой ник\n"
-        "/stats — посмотреть статистику\n"
-        "/history — последние бои\n"
-        "/battle — быстрый поиск, змеиный пик или приглашение друга\n"
-        "/top — посмотреть рейтинг (пока не реализован)"
-    )
-
-
+# Обработчики PvP-команды и текстовых ответов на игровые клавиатуры.
+# Текстовый обработчик принимает выбор в меню, персонажа и боевые действия.
 @dp.message(Command("battle"))
 async def battle_command(message: Message) -> None:
     if message.from_user is None or message.chat is None:
@@ -530,87 +647,6 @@ async def battle_button(message: Message) -> None:
     if stage == "invite_wait":
         await message.answer("Приглашение создано. Отправь другу ссылку или нажми «Отмена».")
         return
-
-
-@dp.message(Command("nick"))
-async def set_nickname(message: Message) -> None:
-    if message.from_user is None:
-        return
-    nickname = (message.text or "").partition(" ")[2].strip()
-    if not nickname:
-        await message.answer("Укажи ник: /nick <ник>")
-        return
-    if len(nickname) > 32:
-        await message.answer("Ник должен быть не длиннее 32 символов.")
-        return
-
-    await get_or_create_player(message.from_user.id, message.from_user.username)
-    await set_game_nickname(message.from_user.id, nickname)
-    await message.answer(f"Игровой ник установлен: {nickname}")
-
-
-@dp.message(Command("stats"))
-async def stats(message: Message) -> None:
-    if message.from_user is None:
-        return
-    await get_or_create_player(message.from_user.id, message.from_user.username)
-    overall, characters = await get_player_stats(message.from_user.id)
-    if overall is None or not (overall.wins or overall.losses or overall.draws):
-        await message.answer("Пока нет завершённых боёв.")
-        return
-
-    def line(label: str, wins: int, losses: int, draws: int) -> str:
-        total = wins + losses + draws
-        rate = wins / total * 100 if total else 0
-        return f"{label}: {wins} побед, {losses} поражений, {draws} ничьих — {rate:.1f}% побед"
-
-    output = [line("Всего", overall.wins, overall.losses, overall.draws)]
-    output.extend(
-        line(character_name(row.character_code), row.wins, row.losses, row.draws)
-        for row in characters
-    )
-    await message.answer("\n".join(output))
-
-
-@dp.message(Command("history"))
-async def history(message: Message) -> None:
-    if message.from_user is None:
-        return
-    battles = await get_player_battle_history(message.from_user.id, limit=10)
-    if not battles:
-        await message.answer("История боёв пока пуста.")
-        return
-
-    lines = []
-    for battle in battles:
-        own = next(
-            participant for participant in battle.participants
-            if participant.player.telegram_id == message.from_user.id
-        )
-        opponent = next(
-            (participant for participant in battle.participants
-                if participant.player.telegram_id != message.from_user.id),
-            None,
-        )
-        if opponent is None:
-            continue
-        opponent_name = (
-            opponent.player.game_nickname
-            or opponent.player.username
-            or str(opponent.player.telegram_id)
-        )
-        result = OUTCOME_NAMES.get(own.outcome or "", "идёт")
-        lines.append(
-            f"Бой №{battle.id}: {character_name(own.character_code)} против {opponent_name} "
-            f"({character_name(opponent.character_code)}) — {result}, действий: {len(battle.actions)}"
-        )
-    await message.answer("\n".join(lines) or "История боёв пока пуста.")
-
-
-@dp.message(Command("top"))
-async def top(message: Message) -> None:
-    await message.answer("Рейтинг пока не реализован.")
-
 
 async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
