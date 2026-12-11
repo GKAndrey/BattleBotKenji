@@ -78,6 +78,8 @@ invite_tokens: dict[str, dict[str, object]] = {}
 pending_invites_by_player: dict[int, str] = {}
 matchmaking_lock = asyncio.Lock()
 next_match_id = 1
+# Test override for the snake-draft D6. Keep None for a Telegram-generated roll.
+DRAFT_DICE_OVERRIDE: int | None = None
 CHARACTER_BUTTONS = [
     ("vivian", "🟢 Вивиан"), ("lutius", "🟡 Люциус"),
     ("hades", "🔴 Хадес"), ("nokturt", "🟣 Ноктюрн"),
@@ -327,11 +329,16 @@ async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: 
         active_matches.pop(int(player_id), None)
     online_matches.pop(int(match["id"]), None)
     snapshot = render_state(battle)
-    winner_name = "Ничья" if winner_index is None else player_label(match["player_data"][winner_index])
+    if winner_index is None:
+        winner_text = "Ничья."
+    else:
+        winner_name = player_label(match["player_data"][winner_index])
+        winner_character = battle.fighters[winner_index].name
+        winner_text = f"Победитель: {winner_name} — {winner_character}."
     for chat_id in match["chats"]:
         await bot.send_message(
             chat_id,
-            f"🏁 Бой завершён. Победитель: {winner_name}.\n\n{snapshot}",
+            f"🏁 Бой завершён. {winner_text}\n\n{snapshot}",
             reply_markup=ReplyKeyboardRemove(),
         )
 
@@ -413,11 +420,28 @@ async def create_online_match(
         )
 
     try:
-        # Telegram возвращает результат интерактивного броска в поле Message.dice.value.
-        dice_message = await bot.send_dice(chat_id=int(match["chats"][0]), emoji="🎲")
-        dice = dice_message.dice
-        if dice is None or dice.value not in range(1, 7):
-            raise RuntimeError("Telegram did not return a valid dice result")
+        if DRAFT_DICE_OVERRIDE is not None:
+            if DRAFT_DICE_OVERRIDE not in range(1, 7):
+                raise ValueError("DRAFT_DICE_OVERRIDE must be between 1 and 6")
+            dice_value = DRAFT_DICE_OVERRIDE
+            roll_notice = f"Тестовый бросок кубика: {dice_value}."
+        else:
+            # Telegram returns the animated dice result in Message.dice.value.
+            dice_message = await bot.send_dice(chat_id=int(match["chats"][0]), emoji="🎲")
+            dice = dice_message.dice
+            if dice is None or dice.value not in range(1, 7):
+                raise RuntimeError("Telegram did not return a valid dice result")
+            dice_value = dice.value
+            roll_notice = ""
+            try:
+                await bot.copy_message(
+                    chat_id=int(match["chats"][1]),
+                    from_chat_id=int(match["chats"][0]),
+                    message_id=dice_message.message_id,
+                )
+            except Exception:
+                logger.exception("Unable to copy the dice animation to the second player")
+                await bot.send_message(int(match["chats"][1]), f"🎲 Выпало {dice_value}.")
     except Exception:
         logger.exception("Unable to toss dice for snake draft")
         for player_id in match["players"]:
@@ -431,13 +455,12 @@ async def create_online_match(
             )
         return
 
-    dice_value = dice.value
     winning_side = "орёл" if dice_value <= 3 else "решка"
     first_picker = coin_sides[winning_side]
     match["draft_order"] = [first_picker, 1 - first_picker]
     for index, chat_id in enumerate(match["chats"]):
         result_text = (
-            f"Выпало {dice_value} — {winning_side}. "
+            f"{roll_notice + ' ' if roll_notice else ''}Выпало {dice_value} — {winning_side}. "
             f"Первым выбирает {player_label(player_data[first_picker])}."
         )
         if index == first_picker:

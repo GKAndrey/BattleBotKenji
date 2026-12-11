@@ -8,9 +8,15 @@ from persons.lutius import Lutius
 from persons.morana import Morana
 from persons.nokturt import Nokturt
 from persons.vivian import Vivian
-from templates.character import Character, damage_over_time_labels, healing_effect_labels
+from templates.character import (
+    Character,
+    damage_over_time_labels,
+    effect_labels,
+    healing_effect_labels,
+)
 
 RULES_VERSION = "3.5"
+SAVE_BATTLES_TO_DB = False
 CHARACTER_CLASSES: dict[str, Type[Character]] = {
     "vivian": Vivian,
     "lutius": Lutius,
@@ -160,9 +166,9 @@ class Battle:
     def _start_turn(self, fighter: FighterState, events: list[str]) -> None:
         character = fighter.character
         for effect, damage in character.b_effects_check().items():
-            self._damage(fighter, damage)
+            dealt = self._damage(fighter, damage)
             effect_name = damage_over_time_labels.get(effect, effect)
-            events.append(f"{effect_name} наносит {damage} урона {fighter.name}.")
+            events.append(f"{fighter.name} получает {_damage_amount(dealt)} от {effect_name}.")
             self._append_death_save(fighter, events)
         if fighter.hp > 0:
             for effect, amount in character.g_effects_check().items():
@@ -179,9 +185,11 @@ class Battle:
     def _perform(self, a: FighterState, t: FighterState, action: str, events: list[str]) -> None:
         c = a.character
         if action == "shield" and a.code == "vivian":
+            hp_before = c.hp
             c.ability_1()
             c.apply_spikes(1)
-            events.append("Щит: +1 HP, блок на два хода и шипы до следующего входящего удара.")
+            healed = c.hp - hp_before
+            events.append(f"Щит: +{healed} HP, защита на два хода, шипы до следующей атаки.")
         elif action == "attack" and a.code in ("vivian", "lutius", "hades", "nokturt"):
             self._attack(a, t, 3, events)
         elif action == "shoulder" and a.code == "lutius":
@@ -209,15 +217,18 @@ class Battle:
         elif action == "bite" and a.code == "morana":
             self._attack(a, t, 2, events)
         elif action == "grip" and a.code == "morana":
-            self._attack(a, t, 3, events); self._heal(a, 2); c.abilities["Кровавая хватка"] = 3
-            events.append("Кровавая хватка лечит Морану на 2 HP.")
+            self._attack(a, t, 3, events)
+            healed = self._heal(a, 2)
+            c.abilities["Кровавая хватка"] = 3
+            events.append(f"Кровавая хватка лечит Морану на {healed} HP.")
         elif action == "fog" and a.code == "morana":
             c.ability_3(t.character)
             events.append("Морана скрывается в тумане.")
         elif action == "ultimate" and a.code == "vivian":
-            c.ultimate_check(); a.used_ultimate = True; self._heal(a, 2)
+            c.ultimate_check(); a.used_ultimate = True
+            healed = self._heal(a, 2)
             c.apply_regeneration(3 if not self.regen_includes_activation_turn else 2)
-            events.append("Ульта Вивиан: +2 HP и регенерация на три тика.")
+            events.append(f"Ульта Вивиан: +{healed} HP, регенерация на три тика.")
         elif action == "ultimate" and a.code == "lutius":
             c.ultimate_check(); a.used_ultimate = True; a.unstoppable_turns = 2
             events.append("Ульта Люциуса: атаки пробивают блок и уклонение на два хода.")
@@ -225,7 +236,7 @@ class Battle:
             immediate_damage = c.ultimate(t.character)
             a.used_ultimate = True
             dealt = self._damage(t, int(immediate_damage or 0))
-            events.append(f"Горение наносит {dealt} урона {t.name} при активации.")
+            events.append(f"{t.name} получает {_damage_amount(dealt)} от огня при активации.")
             self._append_death_save(t, events)
             events.append("Ульта Хадеса накладывает горение: затем 1, 1 и 2 урона в следующие ходы.")
         elif action == "ultimate" and a.code == "morana":
@@ -252,9 +263,10 @@ class Battle:
             t.character.apply_attack_bonus(1)
             events.append("Туман пробит: Морана получает +1 к следующей атаке.")
         actual = self._damage(t, damage)
-        events.append(f"{a.name} наносит {actual} урона.")
+        events.append(f"{a.name} наносит {t.name} {_damage_amount(actual)}.")
         if t.character.consume_spikes():
-            self._damage(a, 1); events.append(f"Шипы наносят {a.name} 1 урон.")
+            reflected = self._damage(a, 1)
+            events.append(f"{a.name} получает {_damage_amount(reflected)} от шипов.")
         if a.bonus_turns:
             a.bonus_turns = 0
             a.character.clear_attack_buffs()
@@ -311,12 +323,68 @@ def normalize_action(character: str, value: str) -> str:
 
 
 def render_state(battle: Battle) -> str:
-    rows = [f"Бой по правилам {RULES_VERSION} · раунд {battle.turn_no}"]
+    blocks = []
     for i, fighter in enumerate(battle.fighters):
         marker = " ← ход" if i == battle.turn_index and not battle.finished else ""
-        cooldowns = ", ".join(f"{name}: {count}" for name, count in fighter.cooldowns.items() if count > 0) or "нет"
-        rows.append(f"{fighter.name}: {fighter.hp}/{fighter.max_hp} HP · КД: {cooldowns}{marker}")
-    return "\n".join(rows)
+        blocks.append(
+            "\n".join((
+                f"{fighter.name}{marker}",
+                f"HP: {fighter.hp}/{fighter.max_hp}",
+                f"Навыки: {_render_skills(fighter)}",
+                f"Эффекты: {_render_effects(fighter)}",
+            ))
+        )
+    header = f"Бой по правилам {RULES_VERSION} · раунд {battle.turn_no}"
+    return f"{header}\n\n" + "\n\n".join(blocks)
+
+
+def _render_skills(fighter: FighterState) -> str:
+    skills: list[str] = []
+    for action, label in CHARACTER_ACTIONS[fighter.code]:
+        slot = ABILITY_SLOT.get((fighter.code, action))
+        cooldown = fighter.cooldowns.get(slot, 0) if slot else 0
+        if cooldown > 0:
+            skills.append(f"{label} — КД: {cooldown}")
+    return "; ".join(skills) or "нет"
+
+
+def _render_effects(fighter: FighterState) -> str:
+    active: list[str] = []
+    for effects in (fighter.character.g_effects, fighter.character.b_effects):
+        for key, remaining in effects.items():
+            if remaining <= 0:
+                continue
+            label = effect_labels.get(key, key)
+            if key in ("burn3", "bleed2", "regen", "heal1", "heal"):
+                active.append(f"{label}: {_russian_count(remaining, ('тик', 'тика', 'тиков'))}")
+            elif key in ("buff_atak_1", "buff_atak_3"):
+                active.append(f"{label} (до следующей атаки)")
+            elif key == "weakness2":
+                active.append(f"{label} (на следующую атаку)")
+            elif key == "spike2":
+                active.append(f"{label} (до следующей атаки)")
+            else:
+                active.append(f"{label}: {remaining}")
+    if fighter.character.defense:
+        active.append(f"Защита: {_russian_count(fighter.character.defense, ('ход', 'хода', 'ходов'))}")
+    if fighter.shoulder_guard:
+        active.append("Плечо: следующий входящий урон вдвое меньше")
+    if fighter.unstoppable_turns:
+        active.append(f"Пробивание защиты: {_russian_count(fighter.unstoppable_turns, ('ход', 'хода', 'ходов'))}")
+    if fighter.death_save_armed:
+        active.append("Тень смерти: активна")
+    return ", ".join(active) or "нет"
+
+
+def _russian_count(value: int, forms: tuple[str, str, str]) -> str:
+    last_two = value % 100
+    last = value % 10
+    form_index = 2 if 11 <= last_two <= 14 else 0 if last == 1 else 1 if 2 <= last <= 4 else 2
+    return f"{value} {forms[form_index]}"
+
+
+def _damage_amount(value: int) -> str:
+    return _russian_count(value, ("урон", "урона", "урона"))
 
 
 def available_actions(battle: Battle) -> list[tuple[str, str]]:
@@ -334,8 +402,7 @@ def action_for_label(battle: Battle, label: str) -> str | None:
 
 
 async def apply_online_action(match: dict[str, object], player_index: int, action: str) -> list[str]:
-    """Apply one validated online turn and persist its action record."""
-    from database import record_battle_action
+    """Apply one validated online turn and optionally persist its action record."""
 
     battle = match.get("battle")
     if not isinstance(battle, Battle):
@@ -346,38 +413,44 @@ async def apply_online_action(match: dict[str, object], player_index: int, actio
     action_no = int(match["action_no"]) + 1
     turn_no = battle.turn_no
     events = battle.act(action)
-    await record_battle_action(
-        int(match["db_battle_id"]),
-        action_no,
-        turn_no,
-        int(match["db_players"][player_index]),
-        action,
-        {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
-    )
+    if SAVE_BATTLES_TO_DB:
+        from database import record_battle_action
+
+        await record_battle_action(
+            int(match["db_battle_id"]),
+            action_no,
+            turn_no,
+            int(match["db_players"][player_index]),
+            action,
+            {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
+        )
     match["action_no"] = action_no
     return events
 
 
 async def start_online_battle(match: dict[str, object], first_turn: int) -> Battle:
-    """Create and persist the combat state for a matched pair."""
-    from database import create_battle
-
-    players = match["players"]
+    """Create the in-memory combat state and optionally persist its record."""
     selected = match["selected"]
-    db_battle_id = await create_battle(
-        [(int(players[i]), str(selected[i])) for i in range(2)],
-        rules_version=RULES_VERSION,
-    )
+    if SAVE_BATTLES_TO_DB:
+        from database import create_battle
+
+        players = match["players"]
+        match["db_battle_id"] = await create_battle(
+            [(int(players[i]), str(selected[i])) for i in range(2)],
+            rules_version=RULES_VERSION,
+        )
     battle = Battle.create(str(selected[0]), str(selected[1]))
     battle.turn_index = first_turn
     battle.round_start_index = first_turn
-    match["db_battle_id"] = db_battle_id
     match["battle"] = battle
     return battle
 
 
 async def persist_online_battle_result(match: dict[str, object], winner_index: int | None, result_type: str) -> None:
-    """Persist the completed result and participant statistics."""
+    """Persist the completed result and participant statistics when enabled."""
+    if not SAVE_BATTLES_TO_DB:
+        return
+
     from database import finish_battle
 
     winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])

@@ -11,7 +11,7 @@ class Vivian(Character):
     def ability_1(self, target = None) -> None:
         if self.abilities['Щит'] == 0:
             if self.defense_check(2):
-                self.hp += 1
+                self.hp = min(self.max_hp, self.hp + 1)
                 self.g_effects['spike2'] = 2
                 self.abilities['Щит'] = 2
                 return True

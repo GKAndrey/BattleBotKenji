@@ -23,8 +23,20 @@ damage_over_time = {
     "bleed2": (2, 2, 2, 2),
 }
 damage_over_time_labels = {
-    "burn3": "Горение",
+    "burn3": "огня",
+    "bleed2": "кровотечения",
+}
+effect_labels = {
+    "burn3": "Огонь",
     "bleed2": "Кровотечение",
+    "spike2": "Шипы",
+    "regen": "Регенерация",
+    "heal1": "Кровавая луна",
+    "buff_atak_1": "Бонус атаки +1",
+    "buff_atak_3": "Бонус атаки +3",
+    "weakness2": "Ослабление атаки -2",
+    "def_idnor2": "Пробивание защиты",
+    "heal": "Лечение",
 }
 healing_effect_labels = {
     "heal": "Лечение",
