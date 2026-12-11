@@ -11,6 +11,7 @@ from keys import BOT_TOKEN
 from database import (
     close_db,
     connect_db,
+    get_game_nickname,
     get_or_create_player,
     get_player_battle_history,
     get_player_stats,
@@ -25,8 +26,47 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+logging.getLogger("aiogram.event").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
+
+
+async def log_incoming_message(handler, event: Message, data: dict):
+    sender = event.from_user
+    if sender is None:
+        sender_label = "неизвестный отправитель"
+    else:
+        sender_label = f"{sender.full_name} (id={sender.id}"
+        if sender.username:
+            sender_label += f", @{sender.username}"
+        sender_label += ")"
+
+    content = event.text or event.caption
+    if content is None:
+        content = f"[вложение: {event.content_type}]"
+    elif event.text is None:
+        content = f"[{event.content_type}] {content}"
+    if len(content) > 300:
+        content = content[:297] + "..."
+
+    log_data = (sender_label, event.chat.id, content)
+    try:
+        result = await handler(event, data)
+    except Exception:
+        logger.exception(
+            "Сообщение от %s | чат=%s | текст=%r | обработка=ошибка",
+            *log_data,
+        )
+        raise
+
+    logger.info(
+        "Сообщение от %s | чат=%s | текст=%r | обработка=завершена",
+        *log_data,
+    )
+    return result
+
+
+dp.message.outer_middleware(log_incoming_message)
 
 battle_setup: dict[tuple[int, int], dict[str, object]] = {}
 matchmaking_queues: dict[str, list[int]] = {"random": [], "draft": []}
@@ -130,20 +170,32 @@ def character_name(code: str) -> str:
     normalized = code.strip().casefold().replace(" ", "_")
     return CHARACTER_NAMES.get(normalized, code)
 
+
+
+
+
 # Общие команды бота.
 @dp.message(Command("start"))
 async def start(message: Message) -> None:
     db_id = None
+    nickname = None
     if message.from_user is not None:
         db_id = await get_or_create_player(message.from_user.id, message.from_user.username)
+        nickname = await get_game_nickname(message.from_user.id)
     payload = (message.text or "").partition(" ")[2].strip()
     if payload.startswith("duel_") and db_id is not None:
         await offer_invite(message, payload.removeprefix("duel_"), db_id)
         return
-    await message.answer(
-        "Привет! Я бот для пошаговых PvP-дуэлей. Используй /help, чтобы узнать команды.\n"
-        "Задай игровой ник командой /nick <ник>."
-    )
+    if nickname:
+        await message.answer(
+            f"Привет, {nickname}! Я бот для пошаговых PvP-дуэлей. "
+            "Используй /help, чтобы узнать команды."
+        )
+    else:
+        await message.answer(
+            "Привет! Я бот для пошаговых PvP-дуэлей. Используй /help, чтобы узнать команды.\n"
+            "Задай игровой ник командой /nick <ник>."
+        )
 
 
 @dp.message(Command("help"))
@@ -238,6 +290,10 @@ async def history(message: Message) -> None:
 @dp.message(Command("top"))
 async def top(message: Message) -> None:
     await message.answer("Рейтинг пока не реализован.")
+
+
+
+
 
 # Игровая логика: матчи, подбор соперников и приглашения.
 # Отправка состояния боя игрокам и завершение онлайн-матча.
@@ -488,6 +544,10 @@ async def offer_invite(message: Message, token: str, db_id: int) -> None:
         f"Игрок {player_label(host)} вызывает тебя на бой.",
         reply_markup=invite_accept_keyboard(),
     )
+
+
+
+
 
 # Обработчики PvP-команды и текстовых ответов на игровые клавиатуры.
 # Текстовый обработчик принимает выбор в меню, персонажа и боевые действия.

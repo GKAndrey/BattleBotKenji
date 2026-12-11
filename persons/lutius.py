@@ -10,10 +10,9 @@ class Lutius(Character):
 
     def ability_1(self, target = None) -> None:
         if self.abilities['Плечо'] == 0:
-            if self.defense_check(1):
-                self.g_effects['buff_atak_1'] = 1
-                self.abilities['Плечо'] = 3
-                return True
+            self.g_effects['buff_atak_1'] = 1
+            self.abilities['Плечо'] = 3
+            return True
         return False
 
     def ability_2(self, target) -> None:

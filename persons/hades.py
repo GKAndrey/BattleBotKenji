@@ -32,11 +32,10 @@ class Hades(Character):
             return False
         return Error("Failed of code")
 
-    def ultimate(self, target) -> None:
-            if self.ultimate_check():
-                target.b_effects['burn3'] = 3
-                return True
-            return False  
+    def ultimate(self, target) -> int | bool:
+        if self.ultimate_check():
+            return target.apply_burning()
+        return False
 
 
 """

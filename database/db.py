@@ -215,6 +215,14 @@ async def get_or_create_player(telegram_id: int, username: str | None) -> int:
         return int(await session.scalar(statement))
 
 
+async def get_game_nickname(telegram_id: int) -> str | None:
+    Session = get_session_factory()
+    async with Session() as session:
+        return await session.scalar(
+            select(Player.game_nickname).where(Player.telegram_id == telegram_id)
+        )
+
+
 async def set_game_nickname(telegram_id: int, nickname: str) -> None:
     Session = get_session_factory()
     async with Session.begin() as session:

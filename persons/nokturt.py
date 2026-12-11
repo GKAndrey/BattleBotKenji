@@ -25,7 +25,7 @@ class Nokturt(Character):
 
     def ability_3(self, target=None) -> None:
         if self.abilities['Уворот'] == 0:
-            self.defense = 1
+            self.defense_check(1)
             self.dodge_count += 1
             self.abilities['Уворот'] = 2
             return True

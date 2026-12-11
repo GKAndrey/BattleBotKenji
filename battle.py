@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Type
 
 from persons.hades import Hades
@@ -8,7 +8,7 @@ from persons.lutius import Lutius
 from persons.morana import Morana
 from persons.nokturt import Nokturt
 from persons.vivian import Vivian
-from templates.character import Character
+from templates.character import Character, damage_over_time_labels, healing_effect_labels
 
 RULES_VERSION = "3.5"
 CHARACTER_CLASSES: dict[str, Type[Character]] = {
@@ -61,20 +61,10 @@ class FighterState:
     code: str
     max_hp: int
     used_ultimate: bool = False
-    shield_turns: int = 0
-    shield_skip_decay: bool = False
-    shield_spikes: bool = False
-    dodge_ready: bool = False
     shoulder_guard: bool = False
-    attack_bonus: int = 0
     bonus_turns: int = 0
     bonus_created_this_action: bool = False
     unstoppable_turns: int = 0
-    helmet_weakness: bool = False
-    burn_ticks: int = 0
-    burn_stage: int = 0
-    regen_ticks: int = 0
-    lunar_ticks: int = 0
     death_save_armed: bool = False
 
     @property
@@ -116,12 +106,8 @@ class Battle:
             character = CHARACTER_CLASSES[code]()
             character.hp = int(character.hp)
             max_hp = {"vivian": 8, "lutius": 12, "hades": 12, "nokturt": 8, "morana": 10}[code]
-            character.b_effects.setdefault("weakness2", 0)
-            character.b_effects.setdefault("buff_atak_1", 0)
-            character.b_effects.setdefault("buff_atak_3", 0)
-            character.g_effects.setdefault("spike2", 0)
-            character.g_effects.setdefault("regen", 0)
             fighters.append(FighterState(character=character, code=code, max_hp=max_hp))
+            character.max_hp = max_hp
         return cls(fighters, regen_includes_activation_turn=regen_includes_activation_turn)
 
     @property
@@ -160,9 +146,7 @@ class Battle:
         elif actor.bonus_turns:
             actor.bonus_turns -= 1
             if not actor.bonus_turns:
-                actor.attack_bonus = 0
-                actor.character.b_effects["buff_atak_1"] = 0
-                actor.character.b_effects["buff_atak_3"] = 0
+                actor.character.clear_attack_buffs()
         if actor.unstoppable_turns:
             actor.unstoppable_turns -= 1
         for slot, remaining in tuple(actor.cooldowns.items()):
@@ -174,53 +158,48 @@ class Battle:
         return events
 
     def _start_turn(self, fighter: FighterState, events: list[str]) -> None:
-        if fighter.burn_ticks:
-            damage = 1 if fighter.burn_stage == 1 else 2
-            fighter.burn_stage += 1
-            fighter.burn_ticks -= 1
-            self._damage(fighter, damage)
-            events.append(f"Горение наносит {damage} урона {fighter.name}.")
         character = fighter.character
-        if fighter.regen_ticks:
-            self._heal(fighter, 1)
-            fighter.regen_ticks -= 1
-            character.g_effects["regen"] = fighter.regen_ticks
-            events.append(f"Регенерация лечит {fighter.name} на 1 HP.")
+        for effect, damage in character.b_effects_check().items():
+            self._damage(fighter, damage)
+            effect_name = damage_over_time_labels.get(effect, effect)
+            events.append(f"{effect_name} наносит {damage} урона {fighter.name}.")
+            self._append_death_save(fighter, events)
+        if fighter.hp > 0:
+            for effect, amount in character.g_effects_check().items():
+                if amount:
+                    effect_name = healing_effect_labels.get(effect, effect)
+                    events.append(f"{effect_name} лечит {fighter.name} на {amount} HP.")
         for source in self.fighters:
-            if source is not fighter and source.lunar_ticks:
-                dealt = self._damage(fighter, 2)
-                self._heal(source, 1)
-                source.lunar_ticks -= 1
-                events.append(f"Кровавая луна: {fighter.name} получает {dealt}, {source.name} лечится на 1 HP.")
+            if source is not fighter:
+                for effect, amount in source.character.g_effects_check(affected_target_turn=True).items():
+                    if amount:
+                        effect_name = healing_effect_labels.get(effect, effect)
+                        events.append(f"{effect_name} лечит {source.name} на {amount} HP.")
 
     def _perform(self, a: FighterState, t: FighterState, action: str, events: list[str]) -> None:
         c = a.character
         if action == "shield" and a.code == "vivian":
             c.ability_1()
-            a.shield_turns = 2; a.shield_skip_decay = True; a.shield_spikes = True
-            c.defense = 2; c.g_effects["spike2"] = 1
+            c.apply_spikes(1)
             events.append("Щит: +1 HP, блок на два хода и шипы до следующего входящего удара.")
         elif action == "attack" and a.code in ("vivian", "lutius", "hades", "nokturt"):
             self._attack(a, t, 3, events)
         elif action == "shoulder" and a.code == "lutius":
             c.ability_1()
-            a.shoulder_guard = True; a.attack_bonus = 1; a.bonus_turns = 1; a.bonus_created_this_action = True
-            c.defense = 1; c.b_effects["buff_atak_1"] = 1
+            a.shoulder_guard = True; a.bonus_turns = 1; a.bonus_created_this_action = True
             events.append("Плечо: блокирует часть ближайшей атаки и даёт +1 к следующей атаке.")
         elif action == "shot" and a.code in ("lutius", "hades"):
             self._attack(a, t, 2 if a.code == "lutius" else 3, events, pierce=True)
             c.abilities["Выстрел"] = 2 if a.code == "lutius" else 3
         elif action == "helmet" and a.code == "hades":
             c.ability_3(t.character)
-            t.helmet_weakness = True
             events.append("Шлем ослабит следующую атаку врага на 2.")
         elif action == "sacrifice" and a.code == "nokturt":
             c.ability_1(t.character)
-            a.attack_bonus = 3; a.bonus_turns = 1; a.bonus_created_this_action = True
+            a.bonus_turns = 1; a.bonus_created_this_action = True
             events.append("Жертвенная рука: −1 HP, +3 к следующей атаке.")
         elif action == "dodge" and a.code in ("vivian", "nokturt"):
             c.ability_3()
-            a.dodge_ready = True
             if a.code == "nokturt":
                 a.character.dodge_count = getattr(c, "dodge_count", 0)
             events.append(f"{a.name} готовится уклониться от следующей атаки.")
@@ -233,66 +212,60 @@ class Battle:
             self._attack(a, t, 3, events); self._heal(a, 2); c.abilities["Кровавая хватка"] = 3
             events.append("Кровавая хватка лечит Морану на 2 HP.")
         elif action == "fog" and a.code == "morana":
-            c.ability_3(t.character); a.dodge_ready = True
+            c.ability_3(t.character)
             events.append("Морана скрывается в тумане.")
         elif action == "ultimate" and a.code == "vivian":
             c.ultimate_check(); a.used_ultimate = True; self._heal(a, 2)
-            a.regen_ticks = 3 if not self.regen_includes_activation_turn else 2
-            c.g_effects["regen"] = a.regen_ticks
+            c.apply_regeneration(3 if not self.regen_includes_activation_turn else 2)
             events.append("Ульта Вивиан: +2 HP и регенерация на три тика.")
         elif action == "ultimate" and a.code == "lutius":
             c.ultimate_check(); a.used_ultimate = True; a.unstoppable_turns = 2
             events.append("Ульта Люциуса: атаки пробивают блок и уклонение на два хода.")
         elif action == "ultimate" and a.code == "hades":
-            c.ultimate_check(); a.used_ultimate = True; t.burn_ticks = 3; t.burn_stage = 1
-            t.character.b_effects["burn3"] = 3
-            events.append("Ульта Хадеса накладывает горение: 1, 2 и 2 урона.")
+            immediate_damage = c.ultimate(t.character)
+            a.used_ultimate = True
+            dealt = self._damage(t, int(immediate_damage or 0))
+            events.append(f"Горение наносит {dealt} урона {t.name} при активации.")
+            self._append_death_save(t, events)
+            events.append("Ульта Хадеса накладывает горение: затем 1, 1 и 2 урона в следующие ходы.")
         elif action == "ultimate" and a.code == "morana":
-            c.ultimate_check(); a.used_ultimate = True; a.lunar_ticks = 4
-            events.append("Кровавая луна начнёт тикать в начале следующего хода противника.")
+            c.ultimate(t.character); a.used_ultimate = True
+            events.append("Кровотечение и лечение от Кровавой луны начнутся в начале следующего хода противника.")
         else:
             raise ValueError(f"Действие «{action}» недоступно персонажу {a.name}.")
 
     def _attack(self, a: FighterState, t: FighterState, base: int, events: list[str], *, pierce: bool = False) -> None:
-        damage = max(0, base + a.attack_bonus)
-        if t.helmet_weakness:
-            damage = max(0, damage - 2); t.helmet_weakness = False
-            t.character.b_effects["weakness2"] = 0
+        was_weakened = t.character.is_weakened()
+        damage = a.character.attack_damage(base, t.character)
+        if was_weakened:
             events.append("Шлем ослабляет атаку на 2.")
         unstoppable = a.unstoppable_turns > 0
         bypass = pierce or unstoppable
         if t.code == "lutius" and t.shoulder_guard:
             damage = max(0, damage - damage // 2); t.shoulder_guard = False
             events.append("Плечо блокирует половину урона (округление вниз).")
-        if not bypass and t.dodge_ready:
-            t.dodge_ready = False; t.character.defense = 0
-            if t.code == "morana":
-                t.attack_bonus = 1; t.bonus_turns = 1
-                t.character.b_effects["buff_atak_1"] = 1
-            events.append(f"{t.name} уклоняется от атаки.")
-            return
-        if bypass and t.dodge_ready:
-            t.dodge_ready = False
-            t.character.defense = 0
-            if t.code == "morana":
-                t.attack_bonus = 1; t.bonus_turns = 1
-                t.character.b_effects["buff_atak_1"] = 1
-                events.append("Туман пробит: Морана получает +1 к следующей атаке.")
-        if not bypass and t.shield_turns:
+        if not bypass and t.character.defense:
             damage = 0
-            events.append("Щит полностью блокирует атаку.")
+            events.append(f"Защита {t.name} полностью блокирует атаку.")
+        elif bypass and t.character.defense and t.code == "morana":
+            t.bonus_turns = 1
+            t.character.apply_attack_bonus(1)
+            events.append("Туман пробит: Морана получает +1 к следующей атаке.")
         actual = self._damage(t, damage)
         events.append(f"{a.name} наносит {actual} урона.")
-        if t.shield_spikes:
-            t.shield_spikes = False; t.character.g_effects["spike2"] = 0
+        if t.character.consume_spikes():
             self._damage(a, 1); events.append(f"Шипы наносят {a.name} 1 урон.")
-        if a.attack_bonus:
-            a.attack_bonus = 0; a.bonus_turns = 0
-            a.character.b_effects["buff_atak_1"] = 0; a.character.b_effects["buff_atak_3"] = 0
-        if t.hp == 0 and t.code == "nokturt" and t.death_save_armed:
-            t.hp = min(3, 1 + getattr(t.character, "dodge_count", 0))
-            t.death_save_armed = False
-            events.append(f"Тень смерти спасает Ноктюрна: остаётся {t.hp} HP.")
+        if a.bonus_turns:
+            a.bonus_turns = 0
+            a.character.clear_attack_buffs()
+        self._append_death_save(t, events)
+
+    @staticmethod
+    def _append_death_save(fighter: FighterState, events: list[str]) -> None:
+        if fighter.hp == 0 and fighter.code == "nokturt" and fighter.death_save_armed:
+            fighter.hp = min(3, 1 + getattr(fighter.character, "dodge_count", 0))
+            fighter.death_save_armed = False
+            events.append(f"Тень смерти спасает Ноктюрна: остаётся {fighter.hp} HP.")
 
     @staticmethod
     def _damage(fighter: FighterState, amount: int) -> int:
@@ -313,11 +286,8 @@ class Battle:
 
     def _advance(self) -> None:
         actor = self.current
-        if actor.shield_turns and actor.shield_skip_decay:
-            actor.shield_skip_decay = False
-        elif actor.shield_turns:
-            actor.shield_turns -= 1
-            actor.character.defense = max(0, actor.shield_turns)
+        if actor.character.defense:
+            actor.character.defense = max(0, actor.character.defense - 1)
         self.turn_index = 1 - self.turn_index
         if self.turn_index == self.round_start_index:
             self.turn_no += 1
