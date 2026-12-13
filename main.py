@@ -1,5 +1,6 @@
 ﻿import asyncio
 import logging
+import os
 import random
 import selectors
 import secrets
@@ -17,7 +18,16 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-from keys import BOT_TOKEN
+try:
+    from keys import BOT_TOKEN as LOCAL_BOT_TOKEN
+except ModuleNotFoundError as exc:
+    if exc.name != "keys":
+        raise
+    LOCAL_BOT_TOKEN = ""
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", LOCAL_BOT_TOKEN)
+if not BOT_TOKEN:
+    raise RuntimeError("Set BOT_TOKEN as an environment variable or in keys.py.")
 from database import (
     close_db,
     connect_db,

@@ -1,4 +1,5 @@
 import logging
+import os
 from datetime import datetime
 from typing import Any
 
@@ -18,7 +19,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
 
-from keys import DATABASE_URL
+try:
+    from keys import DATABASE_URL as LOCAL_DATABASE_URL
+except ModuleNotFoundError as exc:
+    if exc.name != "keys":
+        raise
+    LOCAL_DATABASE_URL = ""
+
+DATABASE_URL = os.environ.get("DATABASE_URL", LOCAL_DATABASE_URL)
 
 logger = logging.getLogger(__name__)
 engine: AsyncEngine | None = None
@@ -162,7 +170,7 @@ async def connect_db() -> AsyncEngine:
     global engine, session_factory
 
     if engine is None:
-        if "USER:PASSWORD@HOST" in DATABASE_URL or "/DATABASE" in DATABASE_URL:
+        if not DATABASE_URL or "USER:PASSWORD@HOST" in DATABASE_URL or "/DATABASE" in DATABASE_URL:
             raise RuntimeError(
                 "Set DATABASE_URL in keys.py to your PostgreSQL connection string."
             )
