@@ -8,6 +8,14 @@ class Vivian(Character):
             abilities={'Щит': 0, 'Атака мечом': 0, 'Уворот': 0, 'Ultimate': 0},
         )
 
+    def skill_description(self, number: int) -> str | None:
+        return {
+            1: "Щит: лечит на 1 HP, даёт защиту на два хода и шипы до следующей входящей атаки.",
+            2: "Меч: наносит 3 урона.",
+            3: "Уворот: защищает от следующей обычной входящей атаки.",
+            4: "Ульта: лечит на 2 HP и даёт регенерацию на 3 тика.",
+        }.get(number)
+
     def ability_1(self, target = None) -> None:
         if self.abilities['Щит'] == 0:
             if self.defense_check(2):

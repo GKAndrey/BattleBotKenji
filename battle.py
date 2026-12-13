@@ -56,7 +56,7 @@ CHARACTER_ACTIONS = {
     "vivian": [("shield", "🛡 Щит"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
     "lutius": [("shoulder", "🛡 Плечо"), ("attack", "⚔️ Меч"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
     "hades": [("shot", "🏹 Выстрел"), ("attack", "🗡 Оружие"), ("helmet", "⛑ Шлем"), ("ultimate", "🔥 Ульта")],
-    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "🌑 Тень смерти")],
+    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот")],
     "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("fog", "🌫 Туман"), ("ultimate", "🌕 Кровавая луна")],
 }
 
@@ -71,7 +71,6 @@ class FighterState:
     bonus_turns: int = 0
     bonus_created_this_action: bool = False
     unstoppable_turns: int = 0
-    death_save_armed: bool = False
 
     @property
     def name(self) -> str:
@@ -204,6 +203,7 @@ class Battle:
             events.append("Шлем ослабит следующую атаку врага на 2.")
         elif action == "sacrifice" and a.code == "nokturt":
             c.ability_1(t.character)
+            self._append_death_save(a, events)
             a.bonus_turns = 1; a.bonus_created_this_action = True
             events.append("Жертвенная рука: −1 HP, +3 к следующей атаке.")
         elif action == "dodge" and a.code in ("vivian", "nokturt"):
@@ -211,9 +211,6 @@ class Battle:
             if a.code == "nokturt":
                 a.character.dodge_count = getattr(c, "dodge_count", 0)
             events.append(f"{a.name} готовится уклониться от следующей атаки.")
-        elif action == "ultimate" and a.code == "nokturt":
-            c.ultimate_check(); a.used_ultimate = True; a.death_save_armed = True
-            events.append("Тень смерти активирована и спасёт от смертельного урона.")
         elif action == "bite" and a.code == "morana":
             self._attack(a, t, 2, events)
         elif action == "grip" and a.code == "morana":
@@ -267,6 +264,7 @@ class Battle:
         if t.character.consume_spikes():
             reflected = self._damage(a, 1)
             events.append(f"{a.name} получает {_damage_amount(reflected)} от шипов.")
+            self._append_death_save(a, events)
         if a.bonus_turns:
             a.bonus_turns = 0
             a.character.clear_attack_buffs()
@@ -274,10 +272,11 @@ class Battle:
 
     @staticmethod
     def _append_death_save(fighter: FighterState, events: list[str]) -> None:
-        if fighter.hp == 0 and fighter.code == "nokturt" and fighter.death_save_armed:
-            fighter.hp = min(3, 1 + getattr(fighter.character, "dodge_count", 0))
-            fighter.death_save_armed = False
-            events.append(f"Тень смерти спасает Ноктюрна: остаётся {fighter.hp} HP.")
+        if fighter.hp <= 0 and fighter.code == "nokturt":
+            passive = getattr(fighter.character, "passive", None)
+            if passive and passive():
+                fighter.used_ultimate = True
+                events.append(f"Пассивка «Тень смерти» спасает Ноктюрна: остаётся {fighter.hp} HP.")
 
     @staticmethod
     def _damage(fighter: FighterState, amount: int) -> int:
@@ -371,8 +370,9 @@ def _render_effects(fighter: FighterState) -> str:
         active.append("Плечо: следующий входящий урон вдвое меньше")
     if fighter.unstoppable_turns:
         active.append(f"Пробивание защиты: {_russian_count(fighter.unstoppable_turns, ('ход', 'хода', 'ходов'))}")
-    if fighter.death_save_armed:
-        active.append("Тень смерти: активна")
+    if fighter.code == "nokturt":
+        passive_state = "сработала" if fighter.used_ultimate else "готова"
+        active.append(f"Пассивка «Тень смерти»: {passive_state}")
     return ", ".join(active) or "нет"
 
 

@@ -5,7 +5,15 @@ import secrets
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 
 from keys import BOT_TOKEN
 from database import (
@@ -18,9 +26,10 @@ from database import (
     set_game_nickname,
 )
 from battle import (
-    Battle, action_for_label, apply_online_action, available_actions,
+    Battle, CHARACTER_ACTIONS, action_for_label, apply_online_action, available_actions,
     persist_online_battle_result, render_state, start_online_battle,
 )
+from skill_info import register_skill_info_handlers
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +38,7 @@ logging.basicConfig(
 logging.getLogger("aiogram.event").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
+register_skill_info_handlers(dp)
 
 
 async def log_incoming_message(handler, event: Message, data: dict):
@@ -109,10 +119,23 @@ def character_keyboard(excluded: str | None = None) -> ReplyKeyboardMarkup:
     return battle_keyboard(labels, placeholder="Выбери персонажа")
 
 
-def action_keyboard(battle: Battle) -> ReplyKeyboardMarkup:
+def action_keyboard(battle: Battle) -> InlineKeyboardMarkup:
     fighter = battle.current
-    actions = [label for _, label in available_actions(battle)]
-    return battle_keyboard(actions, placeholder=f"Ходит {fighter.name}", footer=BUTTON_SURRENDER)
+    skill_numbers = {
+        action: number
+        for number, (action, _) in enumerate(CHARACTER_ACTIONS[fighter.code], 1)
+    }
+    rows = []
+    for action, label in available_actions(battle):
+        rows.append([
+            InlineKeyboardButton(text=label, callback_data=f"действие {action}"),
+            InlineKeyboardButton(
+                text="⚙️",
+                callback_data=f"информация {fighter.code} {skill_numbers[action]}",
+            ),
+        ])
+    rows.append([InlineKeyboardButton(text=BUTTON_SURRENDER, callback_data="сдаться")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def matchmaking_keyboard() -> ReplyKeyboardMarkup:
@@ -305,6 +328,7 @@ async def send_match_turn(bot: Bot, match: dict[str, object], events: list[str] 
     chats = match["chats"]
     if not isinstance(battle, Battle):
         return
+    await _clear_action_keyboards(bot, match)
     current_index = battle.turn_index
     snapshot = render_state(battle)
     event_text = "\n".join(events or [])
@@ -316,7 +340,22 @@ async def send_match_turn(bot: Bot, match: dict[str, object], events: list[str] 
             active_name = player_label(match["player_data"][current_index])
             text = f"⚔️ Ваш бой\n{event_text + chr(10) + chr(10) if event_text else ''}{snapshot}\n\nСейчас ход соперника: {active_name}."
             markup = ReplyKeyboardRemove()
-        await bot.send_message(chat_id, text, reply_markup=markup)
+        sent = await bot.send_message(chat_id, text, reply_markup=markup)
+        if index == current_index:
+            match.setdefault("action_message_ids", {})[index] = sent.message_id
+
+
+async def _clear_action_keyboards(bot: Bot, match: dict[str, object]) -> None:
+    message_ids = match.pop("action_message_ids", {})
+    for index, message_id in message_ids.items():
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=int(match["chats"][index]),
+                message_id=int(message_id),
+                reply_markup=None,
+            )
+        except Exception:
+            logger.debug("Unable to remove stale battle buttons", exc_info=True)
 
 
 async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: int | None, result_type: str) -> None:
@@ -324,6 +363,7 @@ async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: 
     players = match["players"]
     if not isinstance(battle, Battle):
         return
+    await _clear_action_keyboards(bot, match)
     await persist_online_battle_result(match, winner_index, result_type)
     for player_id in players:
         active_matches.pop(int(player_id), None)
@@ -574,6 +614,63 @@ async def offer_invite(message: Message, token: str, db_id: int) -> None:
 
 # Обработчики PvP-команды и текстовых ответов на игровые клавиатуры.
 # Текстовый обработчик принимает выбор в меню, персонажа и боевые действия.
+@dp.callback_query(F.data == "сдаться")
+async def surrender_callback(query: CallbackQuery) -> None:
+    if query.from_user is None:
+        await query.answer()
+        return
+    match_id = active_matches.get(query.from_user.id)
+    match = online_matches.get(match_id) if match_id is not None else None
+    if match is None:
+        await query.answer("Активный бой не найден.", show_alert=True)
+        return
+
+    async with match["lock"]:
+        player_index = match["players"].index(query.from_user.id)
+        await query.answer("Ты сдался.")
+        await finish_online_match(query.bot, match, 1 - player_index, "surrender")
+
+
+@dp.callback_query(F.data.startswith("действие "))
+async def battle_action_callback(query: CallbackQuery) -> None:
+    if query.from_user is None:
+        await query.answer()
+        return
+    match_id = active_matches.get(query.from_user.id)
+    match = online_matches.get(match_id) if match_id is not None else None
+    if match is None:
+        await query.answer("Активный бой не найден.", show_alert=True)
+        return
+
+    async with match["lock"]:
+        battle = match.get("battle")
+        if not isinstance(battle, Battle):
+            await query.answer("Бой ещё не начался.", show_alert=True)
+            return
+        player_index = match["players"].index(query.from_user.id)
+        if player_index != battle.turn_index:
+            await query.answer("Сейчас ход соперника.", show_alert=True)
+            return
+
+        action = (query.data or "").partition(" ")[2]
+        try:
+            events = await apply_online_action(match, player_index, action)
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+
+        await query.answer()
+        if battle.finished:
+            await finish_online_match(
+                query.bot,
+                match,
+                battle.winner,
+                "draw" if battle.winner is None else "normal",
+            )
+        else:
+            await send_match_turn(query.bot, match, events)
+
+
 @dp.message(Command("battle"))
 async def battle_command(message: Message) -> None:
     if message.from_user is None or message.chat is None:
