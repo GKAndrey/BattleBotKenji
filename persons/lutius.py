@@ -8,12 +8,19 @@ class Lutius(Character):
             abilities={'Плечо': 0, 'Атака мечом': 0, 'Выстрел': 0, 'Ultimate': 0},
         )
 
+    def skill_description(self, number: int) -> str | None:
+        return {
+            1: "Плечо: уменьшает ближайший входящий урон вдвое и даёт +1 к следующей атаке.",
+            2: "Меч: наносит 3 урона.",
+            3: "Выстрел: наносит 2 урона сквозь защиту.",
+            4: "Ульта: атаки Люциуса пробивают защиту в течение двух ходов.",
+        }.get(number)
+
     def ability_1(self, target = None) -> None:
         if self.abilities['Плечо'] == 0:
-            if self.defense_check(1):
-                self.g_effects['buff_atak_1'] = 1
-                self.abilities['Плечо'] = 3
-                return True
+            self.g_effects['buff_atak_1'] = 1
+            self.abilities['Плечо'] = 3
+            return True
         return False
 
     def ability_2(self, target) -> None:

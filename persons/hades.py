@@ -8,6 +8,14 @@ class Hades(Character):
             abilities={'Выстрел': 0, 'Атака оружием': 0, 'Шлем': 0, 'Ultimate': 0,},
         )
 
+    def skill_description(self, number: int) -> str | None:
+        return {
+            1: "Выстрел: наносит 3 урона сквозь защиту.",
+            2: "Оружие: наносит 3 урона.",
+            3: "Шлем: ослабляет следующую атаку врага на 2 урона.",
+            4: "Ульта: наносит 1 урон сразу, затем накладывает огонь с тремя тиками: 1, 1 и 2 урона.",
+        }.get(number)
+
     def ability_1(self, target) -> None:
         if self.abilities['Выстрел'] == 0:
             if self.atack(target, 3, def_idnor=1):
@@ -32,11 +40,10 @@ class Hades(Character):
             return False
         return Error("Failed of code")
 
-    def ultimate(self, target) -> None:
-            if self.ultimate_check():
-                target.b_effects['burn3'] = 3
-                return True
-            return False  
+    def ultimate(self, target) -> int | bool:
+        if self.ultimate_check():
+            return target.apply_burning()
+        return False
 
 
 """
