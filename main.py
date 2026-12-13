@@ -1,7 +1,9 @@
 ﻿import asyncio
 import logging
 import random
+import selectors
 import secrets
+import sys
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -840,4 +842,12 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.platform == "win32":
+        asyncio.run(
+            main(),
+            loop_factory=lambda: asyncio.SelectorEventLoop(
+                selectors.SelectSelector()
+            ),
+        )
+    else:
+        asyncio.run(main())
