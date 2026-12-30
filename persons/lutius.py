@@ -4,7 +4,7 @@ class Lutius(Character):
     def __init__(self):
         super().__init__(
             name="Lutius",
-            hp=12,
+            hp=15,
             abilities={'Плечо': 0, 'Атака мечом': 0, 'Выстрел': 0, 'Ultimate': 0},
         )
 
@@ -42,7 +42,7 @@ class Lutius(Character):
         return False
 
 
-"""### 🟡 Люциус — 12 HP
+"""### 🟡 Люциус — 15 HP
 **Роль:** агрессор / пробивание защиты.
 
 | Способность | Эффект | КД |

@@ -5,7 +5,7 @@ class Nokturt(Character):
     def __init__(self):
         super().__init__(
             name="Nokturt",
-            hp=8,
+            hp=11,
             abilities={'Жертвенная рука': 0, 'Атака мечом': 0, 'Уворот': 0},
         )
         self.dodge_count = 0
@@ -50,7 +50,7 @@ class Nokturt(Character):
 
 
 
-'''### 🟣 Ноктюрн — 8 HP
+'''### 🟣 Ноктюрн — 11 HP
 **Роль:** рисковый боец / burst-урон.
 
 | Способность | Эффект | КД |

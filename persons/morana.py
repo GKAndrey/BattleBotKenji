@@ -4,7 +4,7 @@ class Morana(Character):
     def __init__(self):
         super().__init__(
             name="Morana",
-            hp=10,
+            hp=13,
             abilities={'Укус': 0, 'Кровавая хватка': 0, 'Туман': 0, 'Ultimate': 0,},
         )
 
@@ -44,7 +44,7 @@ class Morana(Character):
         return False
 
 
-"""### 🩸 Морана — 10 HP
+"""### 🩸 Морана — 13 HP
 **Роль:** вампир / выживание через урон.
 
 | Способность | Эффект | КД |

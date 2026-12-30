@@ -1,14 +1,16 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
-import random
 import selectors
 import secrets
 import sys
+import time
+from collections import deque
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
@@ -40,12 +42,16 @@ from database import (
     get_player_stats,
     get_top_players,
     set_game_nickname,
-    update_battle_state,
 )
 from skill_info import register_skill_info_handlers
 from admin import register_admin_handlers
 from battle import Battle, RULES_VERSION
-from database import create_battle, finish_battle, record_battle_action
+from database import (
+    StaleBattleState,
+    create_battle,
+    finish_battle,
+    persist_battle_action,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,41 +64,67 @@ register_skill_info_handlers(dp)
 
 
 async def log_incoming_message(handler, event: Message, data: dict):
-    sender = event.from_user
-    if sender is None:
-        sender_label = "неизвестный отправитель"
-    else:
-        sender_label = f"{sender.full_name} (id={sender.id}"
-        if sender.username:
-            sender_label += f", @{sender.username}"
-        sender_label += ")"
-
-    content = event.text or event.caption
-    if content is None:
-        content = f"[вложение: {event.content_type}]"
-    elif event.text is None:
-        content = f"[{event.content_type}] {content}"
-    if len(content) > 300:
-        content = content[:297] + "..."
-
-    log_data = (sender_label, event.chat.id, content)
+    sender_id = event.from_user.id if event.from_user else None
+    text = event.text or event.caption or ""
+    command = text.split(maxsplit=1)[0] if text.startswith("/") else None
+    event_label = f"command={command}" if command else f"type={event.content_type}, chars={len(text)}"
+    log_data = (sender_id, event.chat.id, event_label)
     try:
         result = await handler(event, data)
     except Exception:
         logger.exception(
-            "Сообщение от %s | чат=%s | текст=%r | обработка=ошибка",
+            "Сообщение от user_id=%s | чат=%s | %s | обработка=ошибка",
             *log_data,
         )
         raise
 
     logger.info(
-        "Сообщение от %s | чат=%s | текст=%r | обработка=завершена",
+        "Сообщение от user_id=%s | чат=%s | %s | обработка=завершена",
         *log_data,
     )
     return result
 
 
+class RateLimitMiddleware(BaseMiddleware):
+    """Small per-user burst limiter for updates handled by this bot process."""
+
+    def __init__(self, *, limit: int, period: float, warning: str) -> None:
+        self.limit = limit
+        self.period = period
+        self.warning = warning
+        self.events: dict[int, deque[float]] = {}
+        self.last_cleanup = 0.0
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user is None:
+            return await handler(event, data)
+        now = time.monotonic()
+        if now - self.last_cleanup > 60:
+            cutoff = now - 300
+            self.events = {
+                user_id: times
+                for user_id, times in self.events.items()
+                if times and times[-1] >= cutoff
+            }
+            self.last_cleanup = now
+        times = self.events.setdefault(user.id, deque())
+        cutoff = now - self.period
+        while times and times[0] <= cutoff:
+            times.popleft()
+        if len(times) >= self.limit:
+            try:
+                await event.answer(self.warning, show_alert=isinstance(event, CallbackQuery))
+            except Exception:
+                logger.debug("Unable to send rate-limit response", exc_info=True)
+            return None
+        times.append(now)
+        return await handler(event, data)
+
+
 dp.message.outer_middleware(log_incoming_message)
+dp.message.outer_middleware(RateLimitMiddleware(limit=20, period=10, warning="Слишком много сообщений. Подожди немного."))
+dp.callback_query.outer_middleware(RateLimitMiddleware(limit=12, period=5, warning="Слишком много нажатий. Подожди немного."))
 
 battle_setup: dict[tuple[int, int], dict[str, object]] = {}
 matchmaking_queues: dict[str, list[int]] = {"random": [], "draft": []}
@@ -183,6 +215,10 @@ def mode_for_button(value: str) -> str | None:
 
 def character_for_d20(roll: int) -> str:
     return ("vivian", "lutius", "hades", "nokturt", "morana")[(roll - 1) // 4]
+
+
+def secure_d20_roll() -> int:
+    return secrets.randbelow(20) + 1
 
 
 def player_label(entry: dict[str, object]) -> str:
@@ -362,7 +398,12 @@ async def finish_online_match(bot: Bot, match: dict[str, object], winner_index: 
     battle = match.get("battle")
     if isinstance(battle, Battle) and match.get("db_battle_id"):
         winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])
-        await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
+        persisted = await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
+        if not persisted:
+            for player_id in match["players"]:
+                active_matches.pop(int(player_id), None)
+            online_matches.pop(int(match["id"]), None)
+            return
     players = match["players"]
     for player_id in players:
         active_matches.pop(int(player_id), None)
@@ -573,14 +614,37 @@ async def combat_action_callback(query: CallbackQuery) -> None:
             await query.answer(str(exc), show_alert=True)
             return
         action_no = int(match.get("action_no", 0)) + 1
-        match["action_no"] = action_no
         match["last_action_at"] = datetime.now(timezone.utc)
-        await record_battle_action(
-            int(match["db_battle_id"]), action_no, action_round,
-            int(match["db_players"][player_index]), action,
-            {"events": events, "state": battle.snapshot()},
-        )
-        await update_battle_state(int(match["db_battle_id"]), battle.snapshot())
+        try:
+            state_version = await persist_battle_action(
+                int(match["db_battle_id"]),
+                action_no,
+                action_round,
+                int(match["db_players"][player_index]),
+                action,
+                {"events": events, "state": battle.snapshot()},
+                battle.snapshot(),
+                int(match.get("state_version", 0)),
+            )
+        except StaleBattleState:
+            saved = next(
+                (item for item in await get_active_battles() if item.id == int(match["db_battle_id"])),
+                None,
+            )
+            if saved is not None and saved.state:
+                match["battle"] = Battle.restore(saved.state)
+                match["state_version"] = saved.state_version
+                match["action_no"] = max((item.action_no for item in saved.actions), default=0)
+                match["last_action_at"] = max((item.created_at for item in saved.actions), default=saved.started_at)
+                await query.answer("Бой обновился в другом процессе. Попробуй ещё раз.", show_alert=True)
+                for index in range(2):
+                    await send_combat_state(query.bot, match, index, ["Состояние боя синхронизировано."])
+                schedule_turn_timer(query.bot, match)
+                return
+            await query.answer("Не удалось синхронизировать бой. Обратись к администратору.", show_alert=True)
+            return
+        match["action_no"] = action_no
+        match["state_version"] = state_version
         await query.answer()
         for index in range(2):
             await send_combat_state(query.bot, match, index, events)
@@ -595,8 +659,8 @@ async def surrender_callback(query: CallbackQuery) -> None:
         await query.answer()
         return
     try:
-        _, raw_id, _ = (query.data or "").split(":", 2)
-        match_id = int(raw_id)
+        _, raw_id, raw_round = (query.data or "").split(":", 2)
+        match_id, round_no = int(raw_id), int(raw_round)
     except ValueError:
         await query.answer("Кнопка устарела.", show_alert=True)
         return
@@ -608,6 +672,10 @@ async def surrender_callback(query: CallbackQuery) -> None:
         player_index = match["players"].index(query.from_user.id)
         if query.message is None or query.message.chat.id != int(match["chats"][player_index]):
             await query.answer("Эта кнопка не из твоего чата с ботом.", show_alert=True)
+            return
+        battle = match.get("battle")
+        if not isinstance(battle, Battle) or battle.round_no != round_no:
+            await query.answer("Эта кнопка устарела. Используй /surrender, если хочешь сдаться.", show_alert=True)
             return
         await query.answer("Ты сдался.")
         await finish_online_match(query.bot, match, 1 - player_index, "surrender")
@@ -646,19 +714,19 @@ async def create_online_match(
         pending_invites_by_player.pop(int(player_id), None)
 
     if mode == "random":
-        rolls = [random.randint(1, 20), random.randint(1, 20)]
+        rolls = [secure_d20_roll(), secure_d20_roll()]
         chosen = [character_for_d20(rolls[0]), character_for_d20(rolls[1])]
         while chosen[0] == chosen[1]:
             if rolls[0] == rolls[1]:
-                rolls = [random.randint(1, 20), random.randint(1, 20)]
+                rolls = [secure_d20_roll(), secure_d20_roll()]
                 chosen = [character_for_d20(rolls[0]), character_for_d20(rolls[1])]
                 continue
             loser = 0 if rolls[0] < rolls[1] else 1
-            rolls[loser] = random.randint(1, 20)
+            rolls[loser] = secure_d20_roll()
             chosen[loser] = character_for_d20(rolls[loser])
-        initiative_rolls = [random.randint(1, 20), random.randint(1, 20)]
+        initiative_rolls = [secure_d20_roll(), secure_d20_roll()]
         while initiative_rolls[0] == initiative_rolls[1]:
-            initiative_rolls = [random.randint(1, 20), random.randint(1, 20)]
+            initiative_rolls = [secure_d20_roll(), secure_d20_roll()]
         first_turn = 0 if initiative_rolls[0] > initiative_rolls[1] else 1
         match["selected"] = chosen
         match["rolls"] = rolls
@@ -667,9 +735,9 @@ async def create_online_match(
         await start_combat(bot, match, first_turn)
         return
 
-    rolls = [random.randint(1, 20), random.randint(1, 20)]
+    rolls = [secure_d20_roll(), secure_d20_roll()]
     while rolls[0] == rolls[1]:
-        rolls = [random.randint(1, 20), random.randint(1, 20)]
+        rolls = [secure_d20_roll(), secure_d20_roll()]
     first_picker = 0 if rolls[0] > rolls[1] else 1
     match["rolls"] = rolls
     match["intro"] = f"Броски D20: {rolls[0]} и {rolls[1]}."
@@ -746,7 +814,12 @@ async def create_friend_invite(message: Message, mode: str) -> None:
     if not bot_user.username:
         await message.answer("Для приглашений нужна публичная ссылка на бота.")
         return
-    token = secrets.token_urlsafe(8)
+    now = datetime.now(timezone.utc)
+    for old_token, old_invite in tuple(invite_tokens.items()):
+        expiry = old_invite.get("expires_at")
+        if not isinstance(expiry, datetime) or expiry <= now:
+            invite_tokens.pop(old_token, None)
+    token = secrets.token_urlsafe(16)
     host = {
         "telegram_id": message.from_user.id,
         "db_id": await get_or_create_player(message.from_user.id, message.from_user.username),
@@ -754,11 +827,15 @@ async def create_friend_invite(message: Message, mode: str) -> None:
         "username": message.from_user.username,
         "display_name": message.from_user.full_name,
     }
-    invite_tokens[token] = {"host": host, "mode": mode}
+    invite_tokens[token] = {
+        "host": host,
+        "mode": mode,
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=24),
+    }
     battle_setup[(message.chat.id, message.from_user.id)] = {"stage": "invite_wait", "token": token}
     link = f"https://t.me/{bot_user.username}?start=duel_{token}"
     await message.answer(
-        f"Отправь другу эту ссылку. Вызов действует, пока бот запущен:\n{link}",
+        f"Отправь другу эту ссылку. Вызов действует 24 часа:\n{link}",
         reply_markup=battle_keyboard([], placeholder="Ожидаем принятия вызова"),
     )
 
@@ -769,6 +846,11 @@ async def offer_invite(message: Message, token: str, db_id: int) -> None:
     invite = invite_tokens.get(token)
     if invite is None:
         await message.answer("Приглашение не найдено или уже истекло.")
+        return
+    expires_at = invite.get("expires_at")
+    if not isinstance(expires_at, datetime) or datetime.now(timezone.utc) >= expires_at:
+        invite_tokens.pop(token, None)
+        await message.answer("Срок приглашения истёк. Создай новое через /battle.")
         return
     host = invite["host"]
     if int(host["telegram_id"]) == message.from_user.id:
@@ -852,6 +934,11 @@ async def battle_button(message: Message) -> None:
         invite = invite_tokens.get(invite_token)
         if invite is None:
             await message.answer("Приглашение больше недоступно.", reply_markup=ReplyKeyboardRemove())
+            return
+        expiry = invite.get("expires_at")
+        if not isinstance(expiry, datetime) or datetime.now(timezone.utc) >= expiry:
+            invite_tokens.pop(invite_token, None)
+            await message.answer("Срок приглашения истёк. Попроси прислать новое.", reply_markup=ReplyKeyboardRemove())
             return
         host = invite["host"]
         if value == BUTTON_DECLINE:
@@ -995,6 +1082,7 @@ async def restore_active_matches(bot: Bot) -> None:
             "selected": [part.character_code for part in participants],
             "battle": battle,
             "action_no": max((item.action_no for item in saved.actions), default=0),
+            "state_version": int(saved.state_version),
             "started_at": saved.started_at,
             "last_action_at": max((item.created_at for item in saved.actions), default=saved.started_at),
             "lock": asyncio.Lock(),

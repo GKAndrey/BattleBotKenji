@@ -82,6 +82,7 @@ class Battle(Base):
     )
     rules_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    state_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -216,6 +217,9 @@ async def connect_db() -> AsyncEngine:
         )
         await connection.exec_driver_sql(
             "ALTER TABLE battles ADD COLUMN IF NOT EXISTS state JSONB"
+        )
+        await connection.exec_driver_sql(
+            "ALTER TABLE battles ADD COLUMN IF NOT EXISTS state_version INTEGER NOT NULL DEFAULT 0"
         )
 
     logger.info("Connected to PostgreSQL")
@@ -358,16 +362,34 @@ async def create_battle(
 
     Session = get_session_factory()
     async with Session.begin() as session:
+        telegram_ids = [telegram_id for telegram_id, _ in participants]
+        players = list((await session.scalars(
+            select(Player)
+            .where(Player.telegram_id.in_(telegram_ids))
+            .order_by(Player.id)
+            .with_for_update()
+        )).all())
+        players_by_telegram_id = {player.telegram_id: player for player in players}
+        missing_ids = set(telegram_ids) - set(players_by_telegram_id)
+        if missing_ids:
+            raise LookupError(f"Unregistered Telegram IDs: {sorted(missing_ids)}")
+        active_id = await session.scalar(
+            select(BattleParticipant.id)
+            .join(Battle, Battle.id == BattleParticipant.battle_id)
+            .where(
+                BattleParticipant.player_id.in_([player.id for player in players]),
+                Battle.status == "in_progress",
+            )
+            .limit(1)
+        )
+        if active_id is not None:
+            raise ValueError("A player already has an active battle")
+
         battle = Battle(rules_version=rules_version, state=state)
         session.add(battle)
         await session.flush()
-
         for seat, (telegram_id, character_code) in enumerate(participants, start=1):
-            player = await session.scalar(
-                select(Player).where(Player.telegram_id == telegram_id)
-            )
-            if player is None:
-                raise LookupError(f"Player with Telegram ID {telegram_id} is not registered")
+            player = players_by_telegram_id[telegram_id]
             session.add(
                 BattleParticipant(
                     battle_id=battle.id,
@@ -379,13 +401,47 @@ async def create_battle(
         return battle.id
 
 
-async def update_battle_state(battle_id: int, state: dict[str, Any]) -> None:
+class StaleBattleState(RuntimeError):
+    """Another bot worker committed a newer action for this battle."""
+
+
+async def persist_battle_action(
+    battle_id: int,
+    action_no: int,
+    turn_no: int,
+    player_id: int,
+    action_code: str,
+    details: dict[str, Any],
+    state: dict[str, Any],
+    expected_version: int,
+) -> int:
+    """Atomically store one action and the matching state snapshot."""
     Session = get_session_factory()
     async with Session.begin() as session:
         battle = await session.get(Battle, battle_id, with_for_update=True)
         if battle is None or battle.status != "in_progress":
             raise ValueError("Battle is missing or already completed")
+        if battle.state_version != expected_version:
+            raise StaleBattleState("Battle state changed in another worker")
+        participant = await session.scalar(
+            select(BattleParticipant).where(
+                BattleParticipant.battle_id == battle_id,
+                BattleParticipant.player_id == player_id,
+            )
+        )
+        if participant is None:
+            raise LookupError("Player is not a participant in this battle")
+        session.add(BattleAction(
+            battle_id=battle_id,
+            action_no=action_no,
+            turn_no=turn_no,
+            participant_id=participant.id,
+            action_code=action_code,
+            details=details,
+        ))
         battle.state = state
+        battle.state_version += 1
+        return battle.state_version
 
 
 async def get_active_battles() -> list[Battle]:

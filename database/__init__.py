@@ -9,9 +9,10 @@ from .db import (
     get_player_battle_history,
     get_player_stats,
     get_top_players,
+    persist_battle_action,
     record_battle_action,
     set_game_nickname,
-    update_battle_state,
+    StaleBattleState,
 )
 
 __all__ = [
@@ -25,7 +26,8 @@ __all__ = [
     "get_player_battle_history",
     "get_player_stats",
     "get_top_players",
+    "persist_battle_action",
     "record_battle_action",
     "set_game_nickname",
-    "update_battle_state",
+    "StaleBattleState",
 ]

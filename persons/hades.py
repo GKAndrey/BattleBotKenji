@@ -4,7 +4,7 @@ class Hades(Character):
     def __init__(self):
         super().__init__(
             name="Hades",
-            hp=12,
+            hp=15,
             abilities={'Выстрел': 0, 'Атака оружием': 0, 'Шлем': 0, 'Ultimate': 0,},
         )
 
@@ -47,7 +47,7 @@ class Hades(Character):
 
 
 """
-### 🔴 Хадес — 12 HP
+### 🔴 Хадес — 15 HP
 **Роль:** контроль / истощение.
 
 | Способность | Эффект | КД |

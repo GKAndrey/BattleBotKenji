@@ -4,7 +4,7 @@ class Vivian(Character):
     def __init__(self):
         super().__init__(
             name="Vivian",
-            hp='8',
+            hp='11',
             abilities={'Щит': 0, 'Атака мечом': 0, 'Уворот': 0, 'Ultimate': 0},
         )
 
@@ -47,7 +47,7 @@ class Vivian(Character):
         return False
 
 
-"""### 🟢 Вивиан — 8 HP
+"""### 🟢 Вивиан — 11 HP
 **Роль:** танк / выживание.
 
 | Способность | Эффект | КД |
