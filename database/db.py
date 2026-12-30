@@ -81,6 +81,7 @@ class Battle(Base):
         ForeignKey("players.id", ondelete="SET NULL"), nullable=True
     )
     rules_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -166,6 +167,31 @@ class CharacterStats(Base):
     player: Mapped[Player] = relationship()
 
 
+class AdminLog(Base):
+    __tablename__ = "admin_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    admin_telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    command: Mapped[str] = mapped_column(String(64), index=True)
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+async def record_admin_action(
+    admin_telegram_id: int, command: str, parameters: dict[str, Any] | None = None
+) -> None:
+    Session = get_session_factory()
+    async with Session.begin() as session:
+        session.add(
+            AdminLog(
+                admin_telegram_id=admin_telegram_id,
+                command=command,
+                parameters=parameters or {},
+            )
+        )
+
 async def connect_db() -> AsyncEngine:
     global engine, session_factory
 
@@ -187,6 +213,9 @@ async def connect_db() -> AsyncEngine:
         )
         await connection.exec_driver_sql(
             "ALTER TABLE players ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()"
+        )
+        await connection.exec_driver_sql(
+            "ALTER TABLE battles ADD COLUMN IF NOT EXISTS state JSONB"
         )
 
     logger.info("Connected to PostgreSQL")
@@ -283,8 +312,44 @@ async def get_player_battle_history(telegram_id: int, limit: int = 20) -> list[B
         return list(result.unique().all())
 
 
+async def get_top_players(limit: int = 10) -> list[tuple[str, int]]:
+    """Return wins eligible for /top, applying the daily opponent cap."""
+    Session = get_session_factory()
+    async with Session() as session:
+        result = await session.scalars(
+            select(Battle)
+            .where(Battle.status == "completed", Battle.result_type == "normal")
+            .options(
+                selectinload(Battle.participants).selectinload(BattleParticipant.player),
+                selectinload(Battle.actions),
+            )
+            .order_by(Battle.finished_at.asc())
+        )
+        pair_day_wins: dict[tuple[int, int, object], int] = {}
+        scores: dict[int, tuple[str, int]] = {}
+        for battle in result.unique().all():
+            if not battle.actions or max(action.turn_no for action in battle.actions) < 3:
+                continue
+            winner = next((part for part in battle.participants if part.outcome == "win"), None)
+            loser = next((part for part in battle.participants if part.outcome == "loss"), None)
+            if winner is None or loser is None or battle.finished_at is None:
+                continue
+            day = battle.finished_at.date()
+            opponent_pair = tuple(sorted((winner.player_id, loser.player_id)))
+            key = (opponent_pair[0], opponent_pair[1], day)
+            if pair_day_wins.get(key, 0) >= 5:
+                continue
+            pair_day_wins[key] = pair_day_wins.get(key, 0) + 1
+            player = winner.player
+            label = player.game_nickname or (f"@{player.username}" if player.username else str(player.telegram_id))
+            old_label, points = scores.get(player.id, (label, 0))
+            scores[player.id] = (old_label, points + 1)
+        return sorted(scores.values(), key=lambda row: (-row[1], row[0].casefold()))[:max(1, min(limit, 100))]
+
+
 async def create_battle(
-    participants: list[tuple[int, str]], rules_version: str | None = None
+    participants: list[tuple[int, str]], rules_version: str | None = None,
+    state: dict[str, Any] | None = None,
 ) -> int:
     if len(participants) < 2:
         raise ValueError("A battle needs at least two participants")
@@ -293,7 +358,7 @@ async def create_battle(
 
     Session = get_session_factory()
     async with Session.begin() as session:
-        battle = Battle(rules_version=rules_version)
+        battle = Battle(rules_version=rules_version, state=state)
         session.add(battle)
         await session.flush()
 
@@ -312,6 +377,30 @@ async def create_battle(
                 )
             )
         return battle.id
+
+
+async def update_battle_state(battle_id: int, state: dict[str, Any]) -> None:
+    Session = get_session_factory()
+    async with Session.begin() as session:
+        battle = await session.get(Battle, battle_id, with_for_update=True)
+        if battle is None or battle.status != "in_progress":
+            raise ValueError("Battle is missing or already completed")
+        battle.state = state
+
+
+async def get_active_battles() -> list[Battle]:
+    Session = get_session_factory()
+    async with Session() as session:
+        result = await session.scalars(
+            select(Battle)
+            .where(Battle.status == "in_progress", Battle.state.is_not(None))
+            .options(
+                selectinload(Battle.participants).selectinload(BattleParticipant.player),
+                selectinload(Battle.actions),
+            )
+            .order_by(Battle.id)
+        )
+        return list(result.unique().all())
 
 
 async def record_battle_action(

@@ -4,11 +4,14 @@ from .db import (
     create_battle,
     finish_battle,
     get_game_nickname,
+    get_active_battles,
     get_or_create_player,
     get_player_battle_history,
     get_player_stats,
+    get_top_players,
     record_battle_action,
     set_game_nickname,
+    update_battle_state,
 )
 
 __all__ = [
@@ -17,9 +20,12 @@ __all__ = [
     "create_battle",
     "finish_battle",
     "get_game_nickname",
+    "get_active_battles",
     "get_or_create_player",
     "get_player_battle_history",
     "get_player_stats",
+    "get_top_players",
     "record_battle_action",
     "set_game_nickname",
+    "update_battle_state",
 ]

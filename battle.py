@@ -1,457 +1,417 @@
+"""Pure combat state and rules for a single version 3.8 battle.
+
+This module deliberately does not modify or import the authored character
+classes. It owns match state, action timing, and the rules-version adapter.
+"""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Type
+import random
+from dataclasses import dataclass, field
+from typing import Any
 
-from persons.hades import Hades
-from persons.lutius import Lutius
-from persons.morana import Morana
-from persons.nokturt import Nokturt
-from persons.vivian import Vivian
-from templates.character import (
-    Character,
-    damage_over_time_labels,
-    effect_labels,
-    healing_effect_labels,
-)
+RULES_VERSION = "3.8"
 
-RULES_VERSION = "3.5"
-SAVE_BATTLES_TO_DB = False
-CHARACTER_CLASSES: dict[str, Type[Character]] = {
-    "vivian": Vivian,
-    "lutius": Lutius,
-    "hades": Hades,
-    "nokturt": Nokturt,
-    "morana": Morana,
-}
-CHARACTER_NAMES = {
-    "vivian": "Вивиан", "lutius": "Люциус", "hades": "Хадес",
-    "nokturt": "Ноктюрн", "morana": "Морана",
-}
-ALIASES = {
-    "vivian": "vivian", "вивиан": "vivian", "lutius": "lutius", "люциус": "lutius",
-    "hades": "hades", "хадес": "hades", "хэдес": "hades", "nokturt": "nokturt",
-    "nocturne": "nokturt", "ноктюрн": "nokturt", "morana": "morana", "морана": "morana",
-}
-ACTION_ALIASES = {
-    "attack": "attack", "shield": "shield", "щит": "shield", "sword": "attack", "меч": "attack",
-    "атака": "attack", "выстрел": "shot", "shot": "shot", "оружие": "attack",
-    "weapon": "attack", "shoulder": "shoulder", "плечо": "shoulder", "helmet": "helmet",
-    "шлем": "helmet", "dodge": "dodge", "уворот": "dodge", "sacrifice": "sacrifice",
-    "жертва": "sacrifice", "рука": "sacrifice", "bite": "bite", "укус": "bite",
-    "grip": "grip", "хватка": "grip", "fog": "fog", "туман": "fog",
-    "ult": "ultimate", "ульта": "ultimate", "ultimate": "ultimate",
-}
-ABILITY_SLOT = {
-    ("vivian", "shield"): "Щит", ("vivian", "dodge"): "Уворот",
-    ("lutius", "shoulder"): "Плечо", ("lutius", "shot"): "Выстрел",
-    ("hades", "shot"): "Выстрел", ("hades", "helmet"): "Шлем",
-    ("nokturt", "sacrifice"): "Жертвенная рука", ("nokturt", "dodge"): "Уворот",
-    ("morana", "grip"): "Кровавая хватка", ("morana", "fog"): "Туман",
+CHARACTER_DATA = {
+    "vivian": ("Вивиан", 11),
+    "lutius": ("Люциус", 15),
+    "hades": ("Хадес", 15),
+    "nokturt": ("Ноктюрн", 11),
+    "morana": ("Морана", 13),
 }
 
-# Telegram action labels are kept beside the combat rules so the UI and combat
-# validation use one shared description of each fighter's available actions.
-CHARACTER_ACTIONS = {
-    "vivian": [("shield", "🛡 Щит"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
-    "lutius": [("shoulder", "🛡 Плечо"), ("attack", "⚔️ Меч"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
-    "hades": [("shot", "🏹 Выстрел"), ("attack", "🗡 Оружие"), ("helmet", "⛑ Шлем"), ("ultimate", "🔥 Ульта")],
-    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("attack", "⚔️ Меч"), ("dodge", "💨 Уворот")],
-    "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("fog", "🌫 Туман"), ("ultimate", "🌕 Кровавая луна")],
+ACTION_LABELS = {
+    "vivian": [("shield", "🛡️ Щит"), ("sword", "⚔️ Атака мечом"), ("dodge", "💨 Уворот"), ("ultimate", "✨ Ульта")],
+    "lutius": [("shoulder", "🛡️ Плечо"), ("sword", "⚔️ Атака мечом"), ("shot", "🏹 Выстрел"), ("ultimate", "✨ Ульта")],
+    "hades": [("shot", "🏹 Выстрел"), ("weapon", "⚔️ Атака оружием"), ("helmet", "🪖 Шлем"), ("ultimate", "✨ Ульта")],
+    "nokturt": [("sacrifice", "🩸 Жертвенная рука"), ("sword", "⚔️ Атака мечом"), ("dodge", "💨 Уворот")],
+    "morana": [("bite", "🩸 Укус"), ("grip", "🩸 Кровавая хватка"), ("dodge", "🌫️ Туман"), ("ultimate", "🌕 Ульта")],
 }
+
+COOLDOWNS = {"shield": 2, "dodge": 3, "shoulder": 3, "shot_lutius": 2,
+             "shot_hades": 3, "helmet": 3, "sacrifice": 3, "grip": 3,
+             "mist": 3, "nokturt_dodge": 2}
 
 
 @dataclass
-class FighterState:
-    character: Character
+class Fighter:
     code: str
+    hp: int
     max_hp: int
+    initiative: int = 10  # half-points: 10 means 5.0 OI
+    cooldowns: dict[str, int] = field(default_factory=dict)
+    last_ability: str | None = None
     used_ultimate: bool = False
-    shoulder_guard: bool = False
-    bonus_turns: int = 0
-    bonus_created_this_action: bool = False
-    unstoppable_turns: int = 0
+    used_overcome: bool = False
+    dodge_uses: int = 0
+    block_turns: int = 0
+    dodge_turns: int = 0
+    spikes_active: bool = False
+    pierce_turns: int = 0
+    attack_bonus: int = 0
+    weaken_next: bool = False
+    burn: list[int] = field(default_factory=list)
+    moon_ticks: int = 0
+    regen_ticks: int = 0
+    blood_rune_tick: bool = False
+    rune: str | None = None
+
+    @classmethod
+    def create(cls, code: str) -> "Fighter":
+        if code not in CHARACTER_DATA:
+            raise ValueError(f"Неизвестный персонаж: {code}")
+        _, hp = CHARACTER_DATA[code]
+        return cls(code, hp, hp)
 
     @property
     def name(self) -> str:
-        return CHARACTER_NAMES[self.code]
-
-    @property
-    def hp(self) -> int:
-        return int(self.character.hp)
-
-    @hp.setter
-    def hp(self, value: int) -> None:
-        self.character.hp = max(0, min(self.max_hp, int(value)))
-
-    @property
-    def cooldowns(self) -> dict[str, int]:
-        return self.character.abilities
+        return CHARACTER_DATA[self.code][0]
 
 
 @dataclass
 class Battle:
-    fighters: list[FighterState]
-    turn_index: int = 0
-    round_start_index: int = 0
-    turn_no: int = 1
-    action_no: int = 0
+    fighters: list[Fighter]
+    first_index: int = 0
+    round_no: int = 1
     finished: bool = False
     winner: int | None = None
-    result: str | None = None
-    regen_includes_activation_turn: bool = False
+    pending: list[tuple[int, str, str | None]] = field(default_factory=list)
+    history: list[str] = field(default_factory=list)
+    rng: random.Random = field(default_factory=random.Random, repr=False)
 
     @classmethod
-    def create(cls, first: str, second: str, *, regen_includes_activation_turn: bool = False) -> "Battle":
-        codes = [normalize_character(first), normalize_character(second)]
-        if codes[0] == codes[1]:
-            raise ValueError("В бою должны быть два разных персонажа.")
-        fighters = []
-        for code in codes:
-            character = CHARACTER_CLASSES[code]()
-            character.hp = int(character.hp)
-            max_hp = {"vivian": 8, "lutius": 12, "hades": 12, "nokturt": 8, "morana": 10}[code]
-            fighters.append(FighterState(character=character, code=code, max_hp=max_hp))
-            character.max_hp = max_hp
-        return cls(fighters, regen_includes_activation_turn=regen_includes_activation_turn)
+    def create(cls, first_code: str, second_code: str, first_index: int = 0) -> "Battle":
+        if first_code == second_code:
+            raise ValueError("В бою должны быть разные персонажи.")
+        return cls([Fighter.create(first_code), Fighter.create(second_code)], first_index)
 
-    @property
-    def current(self) -> FighterState:
-        return self.fighters[self.turn_index]
+    @classmethod
+    def restore(cls, state: dict[str, Any]) -> "Battle":
+        fighters = [Fighter(**item) for item in state["fighters"]]
+        pending = [
+            (int(player), str(action), rune)
+            for player, action, rune in state.get("pending", [])
+        ]
+        return cls(
+            fighters=fighters,
+            first_index=int(state.get("first_index", 0)),
+            round_no=int(state.get("round", 1)),
+            finished=bool(state.get("finished", False)),
+            winner=state.get("winner"),
+            pending=pending,
+            history=list(state.get("history", [])),
+        )
 
-    @property
-    def opponent(self) -> FighterState:
-        return self.fighters[1 - self.turn_index]
+    def declaration_order(self) -> list[int]:
+        left, right = self.fighters
+        if left.initiative == right.initiative:
+            first = self.first_index
+        else:
+            first = 0 if left.initiative > right.initiative else 1
+        return [first, 1 - first]
 
-    def act(self, action: str) -> list[str]:
+    def actions_for(self, player: int) -> list[tuple[str, str]]:
+        fighter = self.fighters[player]
+        available = []
+        for action, label in ACTION_LABELS[fighter.code]:
+            if action == "ultimate" and fighter.used_ultimate:
+                continue
+            cd_key = self._cooldown_key(fighter.code, action)
+            if cd_key and fighter.cooldowns.get(cd_key, 0) > 0:
+                continue
+            available.append((action, label))
+        return available
+
+    def submit(self, player: int, action: str, rune: str | None = None) -> list[str]:
         if self.finished:
             raise ValueError("Бой уже завершён.")
-        actor, target = self.current, self.opponent
-        key = normalize_action(actor.code, action)
-        ability = ABILITY_SLOT.get((actor.code, key))
-        if ability and actor.cooldowns.get(ability, 0) > 0:
-            raise ValueError(f"Способность недоступна ещё {actor.cooldowns[ability]} ход(а).")
-        if key == "ultimate" and actor.used_ultimate:
-            raise ValueError("Ульта уже использована в этом бою.")
+        if len(self.pending) >= 2:
+            raise ValueError("Раунд уже разрешается.")
+        order = self.declaration_order()
+        expected = order[len(self.pending)]
+        if player != expected:
+            raise ValueError("Сейчас выбирает соперник.")
+        if action not in {code for code, _ in self.actions_for(player)}:
+            raise ValueError("Это действие сейчас недоступно.")
+        fighter = self.fighters[player]
+        if rune and fighter.rune != rune:
+            raise ValueError("Эта руна больше недоступна.")
+        self.pending.append((player, action, rune))
+        if len(self.pending) == 1:
+            return [f"{fighter.name} объявляет действие: {self.action_label(fighter.code, action)}."]
+        return self._resolve_round()
 
-        events: list[str] = []
-        self._start_turn(actor, events)
-        if actor.hp <= 0:
-            events.append(f"{actor.name} погибает от эффекта в начале хода.")
-            self._finish_if_needed()
-            if not self.finished:
-                self._advance()
+    @staticmethod
+    def action_label(code: str, action: str) -> str:
+        return next((label for item, label in ACTION_LABELS[code] if item == action), action)
+
+    def _resolve_round(self) -> list[str]:
+        events = [
+            f"{self.fighters[player].name} объявляет: {self.action_label(self.fighters[player].code, action)}."
+            for player, action, _ in self.pending
+        ]
+        order = [item[0] for item in self.pending]
+        for fighter in self.fighters:
+            fighter.initiative = min(20, fighter.initiative + 1)  # +0.5 OI
+        self._start_turn_effects(events)
+        # Cooldowns that were active before this round expire after both
+        # declarations have been accepted; cooldowns created below stay intact.
+        self._tick_cooldowns()
+        for player, action, rune in self.pending:
+            self._apply_action(player, action, rune, events)
+            self._try_find_rune(player, action, rune, events)
+        for player in range(2):
+            self._check_death(player, events)
+        if self.finished:
+            self.pending.clear()
+            self.history.extend(events)
             return events
-
-        actor.bonus_created_this_action = False
-        self._perform(actor, target, key, events)
-        self.action_no += 1
-        if actor.bonus_created_this_action:
-            actor.bonus_created_this_action = False
-        elif actor.bonus_turns:
-            actor.bonus_turns -= 1
-            if not actor.bonus_turns:
-                actor.character.clear_attack_buffs()
-        if actor.unstoppable_turns:
-            actor.unstoppable_turns -= 1
-        for slot, remaining in tuple(actor.cooldowns.items()):
-            if remaining > 0:
-                actor.cooldowns[slot] = remaining - 1
-        self._finish_if_needed()
+        self._tick_durations()
         if not self.finished:
-            self._advance()
+            self.round_no += 1
+            self.first_index = order[0]
+        self.pending.clear()
+        self.history.extend(events)
         return events
 
-    def _start_turn(self, fighter: FighterState, events: list[str]) -> None:
-        character = fighter.character
-        for effect, damage in character.b_effects_check().items():
-            dealt = self._damage(fighter, damage)
-            effect_name = damage_over_time_labels.get(effect, effect)
-            events.append(f"{fighter.name} получает {_damage_amount(dealt)} от {effect_name}.")
-            self._append_death_save(fighter, events)
-        if fighter.hp > 0:
-            for effect, amount in character.g_effects_check().items():
-                if amount:
-                    effect_name = healing_effect_labels.get(effect, effect)
-                    events.append(f"{effect_name} лечит {fighter.name} на {amount} HP.")
-        for source in self.fighters:
-            if source is not fighter:
-                for effect, amount in source.character.g_effects_check(affected_target_turn=True).items():
-                    if amount:
-                        effect_name = healing_effect_labels.get(effect, effect)
-                        events.append(f"{effect_name} лечит {source.name} на {amount} HP.")
+    def _start_turn_effects(self, events: list[str]) -> None:
+        for fighter in self.fighters:
+            if fighter.regen_ticks:
+                self._heal(fighter, 1, events, "Регенерация")
+                fighter.regen_ticks -= 1
+            if fighter.blood_rune_tick:
+                self._heal(fighter, 1, events, "Руна Крови")
+                fighter.blood_rune_tick = False
+            if fighter.burn:
+                amount = fighter.burn.pop(0)
+                self._damage(fighter, amount, events, "Горение")
+            if fighter.moon_ticks:
+                owner = self.fighters[1 - self.fighters.index(fighter)]
+                self._damage(owner, 2, events, "Кровавая луна")
+                self._heal(fighter, 1, events, "Кровавая луна")
+                fighter.moon_ticks -= 1
 
-    def _perform(self, a: FighterState, t: FighterState, action: str, events: list[str]) -> None:
-        c = a.character
-        if action == "shield" and a.code == "vivian":
-            hp_before = c.hp
-            c.ability_1()
-            c.apply_spikes(1)
-            healed = c.hp - hp_before
-            events.append(f"Щит: +{healed} HP, защита на два хода, шипы до следующей атаки.")
-        elif action == "attack" and a.code in ("vivian", "lutius", "hades", "nokturt"):
-            self._attack(a, t, 3, events)
-        elif action == "shoulder" and a.code == "lutius":
-            c.ability_1()
-            a.shoulder_guard = True; a.bonus_turns = 1; a.bonus_created_this_action = True
-            events.append("Плечо: блокирует часть ближайшей атаки и даёт +1 к следующей атаке.")
-        elif action == "shot" and a.code in ("lutius", "hades"):
-            self._attack(a, t, 2 if a.code == "lutius" else 3, events, pierce=True)
-            c.abilities["Выстрел"] = 2 if a.code == "lutius" else 3
-        elif action == "helmet" and a.code == "hades":
-            c.ability_3(t.character)
-            events.append("Шлем ослабит следующую атаку врага на 2.")
-        elif action == "sacrifice" and a.code == "nokturt":
-            c.ability_1(t.character)
-            self._append_death_save(a, events)
-            a.bonus_turns = 1; a.bonus_created_this_action = True
-            events.append("Жертвенная рука: −1 HP, +3 к следующей атаке.")
-        elif action == "dodge" and a.code in ("vivian", "nokturt"):
-            c.ability_3()
-            if a.code == "nokturt":
-                a.character.dodge_count = getattr(c, "dodge_count", 0)
-            events.append(f"{a.name} готовится уклониться от следующей атаки.")
-        elif action == "bite" and a.code == "morana":
-            self._attack(a, t, 2, events)
-        elif action == "grip" and a.code == "morana":
-            self._attack(a, t, 3, events)
-            healed = self._heal(a, 2)
-            c.abilities["Кровавая хватка"] = 3
-            events.append(f"Кровавая хватка лечит Морану на {healed} HP.")
-        elif action == "fog" and a.code == "morana":
-            c.ability_3(t.character)
-            events.append("Морана скрывается в тумане.")
-        elif action == "ultimate" and a.code == "vivian":
-            c.ultimate_check(); a.used_ultimate = True
-            healed = self._heal(a, 2)
-            c.apply_regeneration(3 if not self.regen_includes_activation_turn else 2)
-            events.append(f"Ульта Вивиан: +{healed} HP, регенерация на три тика.")
-        elif action == "ultimate" and a.code == "lutius":
-            c.ultimate_check(); a.used_ultimate = True; a.unstoppable_turns = 2
-            events.append("Ульта Люциуса: атаки пробивают блок и уклонение на два хода.")
-        elif action == "ultimate" and a.code == "hades":
-            immediate_damage = c.ultimate(t.character)
-            a.used_ultimate = True
-            dealt = self._damage(t, int(immediate_damage or 0))
-            events.append(f"{t.name} получает {_damage_amount(dealt)} от огня при активации.")
-            self._append_death_save(t, events)
-            events.append("Ульта Хадеса накладывает горение: затем 1, 1 и 2 урона в следующие ходы.")
-        elif action == "ultimate" and a.code == "morana":
-            c.ultimate(t.character); a.used_ultimate = True
-            events.append("Кровотечение и лечение от Кровавой луны начнутся в начале следующего хода противника.")
-        else:
-            raise ValueError(f"Действие «{action}» недоступно персонажу {a.name}.")
+    def _apply_action(self, player: int, action: str, rune: str | None, events: list[str]) -> None:
+        actor = self.fighters[player]
+        target = self.fighters[1 - player]
+        actor.last_ability = action
+        attack_cost = action in {"sword", "weapon", "shot", "bite", "grip", "ultimate"}
+        if action == "sacrifice":
+            actor.initiative -= 2
+        elif action in {"shield", "dodge", "shoulder", "helmet"}:
+            actor.initiative = min(20, actor.initiative + 2)
+        elif attack_cost:
+            actor.initiative -= 4
+        if actor.initiative <= -8:
+            actor.initiative = 10
+            events.append(f"{actor.name} пропускает ход и восстанавливает ОИ до 5.")
+            return
 
-    def _attack(self, a: FighterState, t: FighterState, base: int, events: list[str], *, pierce: bool = False) -> None:
-        was_weakened = t.character.is_weakened()
-        damage = a.character.attack_damage(base, t.character)
-        if was_weakened:
-            events.append("Шлем ослабляет атаку на 2.")
-        unstoppable = a.unstoppable_turns > 0
-        bypass = pierce or unstoppable
-        if t.code == "lutius" and t.shoulder_guard:
-            damage = max(0, damage - damage // 2); t.shoulder_guard = False
-            events.append("Плечо блокирует половину урона (округление вниз).")
-        if not bypass and t.character.defense:
-            damage = 0
-            events.append(f"Защита {t.name} полностью блокирует атаку.")
-        elif bypass and t.character.defense and t.code == "morana":
-            t.bonus_turns = 1
-            t.character.apply_attack_bonus(1)
-            events.append("Туман пробит: Морана получает +1 к следующей атаке.")
-        actual = self._damage(t, damage)
-        events.append(f"{a.name} наносит {t.name} {_damage_amount(actual)}.")
-        if t.character.consume_spikes():
-            reflected = self._damage(a, 1)
-            events.append(f"{a.name} получает {_damage_amount(reflected)} от шипов.")
-            self._append_death_save(a, events)
-        if a.bonus_turns:
-            a.bonus_turns = 0
-            a.character.clear_attack_buffs()
-        self._append_death_save(t, events)
+        if action == "shield":
+            self._heal(actor, 1, events, "Щит")
+            actor.block_turns = 2
+            actor.spikes_active = True
+            actor.cooldowns["shield"] = 2
+            events.append(f"{actor.name} поднимает Щит.")
+        elif action in {"dodge"}:
+            actor.dodge_turns = 1
+            actor.dodge_uses += 1
+            key = "nokturt_dodge" if actor.code == "nokturt" else "dodge"
+            actor.cooldowns[key] = COOLDOWNS[key]
+            events.append(f"{actor.name} готовит уклонение.")
+        elif action == "shoulder":
+            actor.block_turns = 1
+            actor.attack_bonus += 1
+            actor.cooldowns["shoulder"] = 3
+            events.append(f"{actor.name} использует Плечо: блок и +1 к следующей атаке.")
+        elif action == "helmet":
+            target.weaken_next = True
+            actor.cooldowns["helmet"] = 3
+            events.append(f"{actor.name} надевает Шлем: следующая атака врага ослаблена.")
+        elif action == "sacrifice":
+            self._damage(actor, 1, events, "Жертвенная рука")
+            actor.attack_bonus += 3
+            actor.cooldowns["sacrifice"] = 3
+            events.append(f"{actor.name} готовит усиленную атаку.")
+        elif action == "ultimate" and actor.code == "vivian":
+            actor.used_ultimate = True
+            self._heal(actor, 2, events, "Ульта Вивиан")
+            actor.regen_ticks = 3
+            events.append("Регенерация Вивиан начнётся со следующего хода.")
+        elif action == "ultimate" and actor.code == "lutius":
+            actor.used_ultimate = True
+            actor.pierce_turns = 3
+            events.append("Атаки Люциуса будут пробивать защиту два хода.")
+        elif action == "ultimate" and actor.code == "hades":
+            actor.used_ultimate = True
+            damage = 1 + self.rng.choices([-1, 0, 1], weights=[10, 80, 10])[0]
+            damage += actor.attack_bonus + (1 if rune == "fury" else 0)
+            if actor.initiative <= -4:
+                damage -= 1
+            actor.attack_bonus = 0
+            self._damage(target, max(0, damage), events, "Ульта Хадеса")
+            target.burn = [1, 1, 2]
+            events.append("На противника наложено горение: 1, 1, 2.")
+        elif action == "ultimate" and actor.code == "nokturt":
+            raise ValueError("Тень смерти срабатывает автоматически.")
+        elif action == "ultimate" and actor.code == "morana":
+            actor.used_ultimate = True
+            actor.moon_ticks = 4
+            events.append("Кровавая луна начнётся со следующего хода.")
+        elif action == "grip":
+            self._attack(actor, target, 3, events, rune)
+            self._heal(actor, 2, events, "Кровавая хватка")
+            actor.cooldowns["grip"] = 3
+        elif action == "bite":
+            self._attack(actor, target, 3, events, rune)
+        elif action == "shot":
+            damage = 2 if actor.code == "lutius" else 3
+            self._attack(actor, target, damage, events, rune, pierce=True)
+            key = "shot_lutius" if actor.code == "lutius" else "shot_hades"
+            actor.cooldowns[key] = COOLDOWNS[key]
+        elif action in {"sword", "weapon"}:
+            self._attack(actor, target, 3, events, rune)
+        if rune:
+            self._activate_rune(actor, target, rune, action, events)
 
-    @staticmethod
-    def _append_death_save(fighter: FighterState, events: list[str]) -> None:
-        if fighter.hp <= 0 and fighter.code == "nokturt":
-            passive = getattr(fighter.character, "passive", None)
-            if passive and passive():
-                fighter.used_ultimate = True
-                events.append(f"Пассивка «Тень смерти» спасает Ноктюрна: остаётся {fighter.hp} HP.")
+    def _attack(self, actor: Fighter, target: Fighter, base: int, events: list[str], rune: str | None, pierce: bool = False) -> None:
+        damage = base + self.rng.choices([-1, 0, 1], weights=[10, 80, 10])[0]
+        if actor.initiative <= -4:
+            damage -= 1
+        damage += actor.attack_bonus
+        actor.attack_bonus = 0
+        if rune == "fury":
+            damage += 1
+        damage = max(0, damage)
+        if target.weaken_next:
+            damage = max(0, damage - 2)
+            target.weaken_next = False
+        bypass = pierce or actor.pierce_turns > 0
+        if target.dodge_turns > 0:
+            target.dodge_turns = 0
+            if target.code == "morana":
+                target.attack_bonus += 1
+            if bypass:
+                events.append(f"Уклонение {target.name} пробито.")
+            else:
+                events.append(f"{target.name} уклоняется от атаки.")
+                return
+        if not bypass and target.block_turns > 0:
+            damage = damage - damage // 2 if target.code == "lutius" else 0
+        self._damage(target, damage, events, "Атака")
+        if target.spikes_active and target.code == "vivian":
+            target.spikes_active = False
+            self._damage(actor, 1, events, "Шипы Вивиан")
 
-    @staticmethod
-    def _damage(fighter: FighterState, amount: int) -> int:
-        actual = min(fighter.hp, max(0, amount)); fighter.hp -= actual; return actual
+    def _activate_rune(self, actor: Fighter, target: Fighter, rune: str, action: str, events: list[str]) -> None:
+        actor.rune = None
+        if rune == "impetus":
+            actor.initiative = min(20, actor.initiative + 4)
+            events.append(f"{actor.name} активирует Руну Импетуса: +2 ОИ.")
+        elif rune == "blood":
+            self._heal(actor, 1, events, "Руна Крови")
+            actor.blood_rune_tick = True
+            events.append("Руна Крови восстановит 1 HP в начале следующего хода.")
+        elif rune == "sabotage":
+            key = self._cooldown_key(target.code, target.last_ability or "")
+            if key and target.cooldowns.get(key, 0) > 0:
+                target.cooldowns[key] += 1
+                events.append("Руна Саботажа увеличивает ближайший КД противника на ход.")
+            else:
+                events.append("Руна Саботажа не нашла способность на КД.")
+        elif rune == "fury" and action not in {"sword", "weapon", "shot", "bite", "grip"}:
+            events.append("Руна Ярости сгорела без атаки.")
 
-    @staticmethod
-    def _heal(fighter: FighterState, amount: int) -> int:
-        actual = min(max(0, amount), fighter.max_hp - fighter.hp); fighter.hp += actual; return actual
+    def _try_find_rune(self, player: int, action: str, rune: str | None, events: list[str]) -> None:
+        fighter = self.fighters[player]
+        if rune is not None or fighter.rune is not None:
+            return
+        if self.rng.randint(1, 100) <= 15:
+            fighter.rune = self.rng.choice(["impetus", "blood", "sabotage", "fury"])
+            labels = {"impetus": "Импетуса", "blood": "Крови", "sabotage": "Саботажа", "fury": "Ярости"}
+            events.append(f"{fighter.name} нашёл Руну {labels[fighter.rune]}.")
 
-    def _finish_if_needed(self) -> None:
-        dead = [i for i, fighter in enumerate(self.fighters) if fighter.hp <= 0]
-        if dead:
+    def _damage(self, fighter: Fighter, amount: int, events: list[str], source: str, allow_overcome: bool = True) -> None:
+        amount = max(0, amount)
+        fighter.hp -= amount
+        events.append(f"{source}: {fighter.name} получает {amount} урона ({max(0, fighter.hp)}/{fighter.max_hp} HP).")
+        if fighter.hp <= 0 and fighter.code == "nokturt" and not fighter.used_ultimate:
+            fighter.used_ultimate = True
+            fighter.hp = min(3, 1 + fighter.dodge_uses)
+            fighter.initiative = min(20, fighter.initiative + 2)
+            fighter.weaken_next = False
+            fighter.burn.clear()
+            fighter.moon_ticks = 0
+            events.append(f"Тень смерти спасает Ноктюрна: {fighter.hp} HP.")
+        elif fighter.hp <= 0 and allow_overcome and not fighter.used_overcome:
+            if self.rng.randint(1, 100) <= 12:
+                fighter.used_overcome = True
+                fighter.hp = 1
+                fighter.initiative = max(fighter.initiative, 8)
+                events.append(f"Превозмогание срабатывает: {fighter.name} остаётся с 1 HP.")
+
+    def _check_death(self, player: int, events: list[str]) -> None:
+        if self.finished:
+            return
+        if self.fighters[player].hp > 0:
+            return
+        other = self.fighters[1 - player]
+        if other.hp <= 0:
             self.finished = True
-            if len(dead) == 2:
-                self.winner = None; self.result = "draw"
-            else:
-                self.winner = 1 - dead[0]; self.result = "win"
+            self.winner = None
+            events.append("Оба бойца повержены. Ничья.")
+        else:
+            self.finished = True
+            self.winner = 1 - player
 
-    def _advance(self) -> None:
-        actor = self.current
-        if actor.character.defense:
-            actor.character.defense = max(0, actor.character.defense - 1)
-        self.turn_index = 1 - self.turn_index
-        if self.turn_index == self.round_start_index:
-            self.turn_no += 1
+    @staticmethod
+    def _heal(fighter: Fighter, amount: int, events: list[str], source: str) -> None:
+        before = fighter.hp
+        fighter.hp = min(fighter.max_hp, fighter.hp + amount)
+        if fighter.hp > before:
+            events.append(f"{source}: {fighter.name} восстанавливает {fighter.hp - before} HP.")
 
+    def _tick_cooldowns(self) -> None:
+        for fighter in self.fighters:
+            for key, value in tuple(fighter.cooldowns.items()):
+                if value <= 1:
+                    fighter.cooldowns.pop(key, None)
+                else:
+                    fighter.cooldowns[key] = value - 1
 
-def normalize_character(value: str) -> str:
-    key = value.strip().casefold()
-    if key not in ALIASES:
-        raise ValueError("Персонаж: Вивиан, Люциус, Хадес, Ноктюрн или Морана.")
-    return ALIASES[key]
+    def _tick_durations(self) -> None:
+        for fighter in self.fighters:
+            fighter.spikes_active = False
+            if fighter.block_turns:
+                fighter.block_turns -= 1
+            if fighter.pierce_turns:
+                fighter.pierce_turns -= 1
 
+    @staticmethod
+    def _cooldown_key(code: str, action: str) -> str | None:
+        if action == "dodge":
+            return "nokturt_dodge" if code == "nokturt" else "dodge"
+        if action == "shot":
+            return "shot_hades" if code == "hades" else "shot_lutius"
+        if action == "grip":
+            return "grip"
+        return action if action in COOLDOWNS else None
 
-def normalize_action(character: str, value: str) -> str:
-    key = value.strip().casefold()
-    if key not in ACTION_ALIASES:
-        raise ValueError("Неизвестное действие. Используй /battle без параметров для справки.")
-    action = ACTION_ALIASES[key]
-    if action == "attack" and character == "morana":
-        return "bite"
-    return action
+    def render(self) -> str:
+        rows = [f"Раунд {self.round_no}"]
+        for fighter in self.fighters:
+            oi = fighter.initiative / 2
+            cooldowns = ", ".join(f"{key}: {value}" for key, value in fighter.cooldowns.items()) or "готовы"
+            rune = fighter.rune or "нет"
+            rows.append(f"{fighter.name}: {max(0, fighter.hp)}/{fighter.max_hp} HP · ОИ {oi:g} · КД {cooldowns} · руна {rune}")
+        return "\n".join(rows)
 
-
-def render_state(battle: Battle) -> str:
-    blocks = []
-    for i, fighter in enumerate(battle.fighters):
-        marker = " ← ход" if i == battle.turn_index and not battle.finished else ""
-        blocks.append(
-            "\n".join((
-                f"{fighter.name}{marker}",
-                f"HP: {fighter.hp}/{fighter.max_hp}",
-                f"Навыки: {_render_skills(fighter)}",
-                f"Эффекты: {_render_effects(fighter)}",
-            ))
-        )
-    header = f"Бой по правилам {RULES_VERSION} · раунд {battle.turn_no}"
-    return f"{header}\n\n" + "\n\n".join(blocks)
-
-
-def _render_skills(fighter: FighterState) -> str:
-    skills: list[str] = []
-    for action, label in CHARACTER_ACTIONS[fighter.code]:
-        slot = ABILITY_SLOT.get((fighter.code, action))
-        cooldown = fighter.cooldowns.get(slot, 0) if slot else 0
-        if cooldown > 0:
-            skills.append(f"{label} — КД: {cooldown}")
-    return "; ".join(skills) or "нет"
-
-
-def _render_effects(fighter: FighterState) -> str:
-    active: list[str] = []
-    for effects in (fighter.character.g_effects, fighter.character.b_effects):
-        for key, remaining in effects.items():
-            if remaining <= 0:
-                continue
-            label = effect_labels.get(key, key)
-            if key in ("burn3", "bleed2", "regen", "heal1", "heal"):
-                active.append(f"{label}: {_russian_count(remaining, ('тик', 'тика', 'тиков'))}")
-            elif key in ("buff_atak_1", "buff_atak_3"):
-                active.append(f"{label} (до следующей атаки)")
-            elif key == "weakness2":
-                active.append(f"{label} (на следующую атаку)")
-            elif key == "spike2":
-                active.append(f"{label} (до следующей атаки)")
-            else:
-                active.append(f"{label}: {remaining}")
-    if fighter.character.defense:
-        active.append(f"Защита: {_russian_count(fighter.character.defense, ('ход', 'хода', 'ходов'))}")
-    if fighter.shoulder_guard:
-        active.append("Плечо: следующий входящий урон вдвое меньше")
-    if fighter.unstoppable_turns:
-        active.append(f"Пробивание защиты: {_russian_count(fighter.unstoppable_turns, ('ход', 'хода', 'ходов'))}")
-    if fighter.code == "nokturt":
-        passive_state = "сработала" if fighter.used_ultimate else "готова"
-        active.append(f"Пассивка «Тень смерти»: {passive_state}")
-    return ", ".join(active) or "нет"
-
-
-def _russian_count(value: int, forms: tuple[str, str, str]) -> str:
-    last_two = value % 100
-    last = value % 10
-    form_index = 2 if 11 <= last_two <= 14 else 0 if last == 1 else 1 if 2 <= last <= 4 else 2
-    return f"{value} {forms[form_index]}"
-
-
-def _damage_amount(value: int) -> str:
-    return _russian_count(value, ("урон", "урона", "урона"))
-
-
-def available_actions(battle: Battle) -> list[tuple[str, str]]:
-    fighter = battle.current
-    return [
-        (action, label)
-        for action, label in CHARACTER_ACTIONS[fighter.code]
-        if not ((slot := ABILITY_SLOT.get((fighter.code, action))) and fighter.cooldowns.get(slot, 0) > 0)
-        and not (action == "ultimate" and fighter.used_ultimate)
-    ]
-
-
-def action_for_label(battle: Battle, label: str) -> str | None:
-    return next((action for action, text in CHARACTER_ACTIONS[battle.current.code] if text == label), None)
-
-
-async def apply_online_action(match: dict[str, object], player_index: int, action: str) -> list[str]:
-    """Apply one validated online turn and optionally persist its action record."""
-
-    battle = match.get("battle")
-    if not isinstance(battle, Battle):
-        raise ValueError("Бой ещё не начался.")
-    if player_index != battle.turn_index:
-        raise ValueError("Сейчас ход соперника.")
-
-    action_no = int(match["action_no"]) + 1
-    turn_no = battle.turn_no
-    events = battle.act(action)
-    if SAVE_BATTLES_TO_DB:
-        from database import record_battle_action
-
-        await record_battle_action(
-            int(match["db_battle_id"]),
-            action_no,
-            turn_no,
-            int(match["db_players"][player_index]),
-            action,
-            {"events": events, "hp": [fighter.hp for fighter in battle.fighters]},
-        )
-    match["action_no"] = action_no
-    return events
-
-
-async def start_online_battle(match: dict[str, object], first_turn: int) -> Battle:
-    """Create the in-memory combat state and optionally persist its record."""
-    selected = match["selected"]
-    if SAVE_BATTLES_TO_DB:
-        from database import create_battle
-
-        players = match["players"]
-        match["db_battle_id"] = await create_battle(
-            [(int(players[i]), str(selected[i])) for i in range(2)],
-            rules_version=RULES_VERSION,
-        )
-    battle = Battle.create(str(selected[0]), str(selected[1]))
-    battle.turn_index = first_turn
-    battle.round_start_index = first_turn
-    match["battle"] = battle
-    return battle
-
-
-async def persist_online_battle_result(match: dict[str, object], winner_index: int | None, result_type: str) -> None:
-    """Persist the completed result and participant statistics when enabled."""
-    if not SAVE_BATTLES_TO_DB:
-        return
-
-    from database import finish_battle
-
-    winner_db_id = None if winner_index is None else int(match["db_players"][winner_index])
-    await finish_battle(int(match["db_battle_id"]), winner_db_id, result_type)
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "round": self.round_no,
+            "first_index": self.first_index,
+            "finished": self.finished,
+            "winner": self.winner,
+            "pending": [list(item) for item in self.pending],
+            "history": self.history[-100:],
+            "fighters": [fighter.__dict__.copy() for fighter in self.fighters],
+        }
